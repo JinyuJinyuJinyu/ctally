@@ -256,6 +256,10 @@ def test_jump_distinguishes_the_same_pane_id_on_different_servers(state, monkeyp
     assert cli.jump("%1", None, "/here") == 0
     assert calls[0] == [system.tmux_binary() or "tmux", "-S", "/here", "switch-client", "-t", "%2"]
     assert capsys.readouterr().out == "CTally: next · done\n"
+    # Wrap to the first local pane even when another server leads the queue.
+    assert cli.jump("%2", None, "/here") == 0
+    assert calls[-1][-2:] == ["-t", "%1"]
+    assert capsys.readouterr().out == "CTally: current · waiting\n"
 
 
 def attach_client(server, session: str):

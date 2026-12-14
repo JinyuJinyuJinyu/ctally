@@ -9,23 +9,26 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
-import math
 import os
 import sys
 import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import system
 from .codex_hooks import EVENTS, home
-from .sessions import Ask, Context, Session, State, TmuxLocator
+
+# Only the reader needs the session models. Keep them out of each hook's startup.
+if TYPE_CHECKING:
+    from .sessions import Context, Session
 
 
 def _read(path: Path) -> dict:
     try:
         value = json.loads(path.read_bytes())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     return value if isinstance(value, dict) else {}
 
@@ -37,16 +40,31 @@ def _process() -> tuple[int, int]:
     session environment for hooks, so its tmux pane still gives the correct terminal.
     Outside tmux we leave the terminal unknown instead of focusing the daemon's parent.
     """
+    # macOS would otherwise start two or three ps processes per ancestor
+    # on every tool call. Read the parent chain from one bounded snapshot.
+    processes = {}
+    if not system.LINUX:
+        snapshot = system.run(["ps", "-x", "-ww", "-o", "pid=,ppid=,tty=,comm="], timeout=2)
+        for line in (snapshot or "").splitlines():
+            parts = line.split(None, 3)
+            if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit():
+                processes[int(parts[0])] = (int(parts[1]), parts[2], parts[3])
     owner, terminal = 0, 0
     pid = os.getppid()
     for _ in range(16):
-        program = system.program(pid) if system.LINUX else system.run(["ps", "-o", "comm=", "-p", str(pid)])
-        if program and Path(program.strip()).name in ("codex", "codex-cli"):
+        if system.LINUX:
+            program = system.program(pid)
+            parent = system.parent(pid)
+        elif pid in processes:
+            parent, tty, program = processes[pid]
+        else:
+            break
+        if program and Path(program).name in ("codex", "codex-cli"):
             owner = owner or pid
-            if system.tty(pid):
+            has_terminal = system.tty(pid) if system.LINUX else not tty.startswith("?")
+            if has_terminal:
                 terminal = pid
                 break
-        parent = system.parent(pid)
         if not parent or parent <= 1 or parent == pid:
             break
         pid = parent
@@ -106,7 +124,9 @@ def record(payload: dict, directory: Path) -> None:
                         previous.get("cwd") or payload.get("cwd", ""),
                  "transcript_path": payload.get("transcript_path") or previous.get("transcript_path"),
                  "started": previous.get("started", now), "updated": now}
-        pending = value.setdefault("pending", {})
+        pending = previous.get("pending")
+        if not isinstance(pending, dict):
+            pending = {}
         state = previous.get("state", "idle")
         tool = str(payload.get("tool_name", "")).rsplit(".", 1)[-1]
         if event == "SessionStart":
@@ -157,9 +177,10 @@ def context_from(payload: dict) -> Context | None:
     if not isinstance(usage, dict):
         return None
     size, tokens = info.get("model_context_window"), usage.get("total_tokens")
-    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
-           for v in (size, tokens)) or size <= 0 or tokens < 0:
+    if any(type(v) not in (int, float) or not 0 <= v < 2**63 or int(v) != v
+           for v in (size, tokens)) or not size:
         return None
+    from .sessions import Context
     return Context(100 * tokens / size, int(size), int(tokens))
 
 
@@ -167,6 +188,9 @@ class Transcript:
     """Read only appended rollout data, at most 1 MiB per poll, keeping partial lines."""
 
     def __init__(self):
+        self._reset()
+
+    def _reset(self) -> None:
         self.stamp = None
         self.offset = 0
         self.context = None
@@ -174,30 +198,36 @@ class Transcript:
         self.changed = 0.0
 
     def poll(self, path: Path) -> None:
+        from .sessions import State
+
         try:
             stat = path.stat()
             stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
             if stamp == self.stamp:
                 return
             if self.stamp and (stamp[0] != self.stamp[0] or stamp[1] <= self.stamp[1]):
-                self.offset, self.context, self.state, self.changed = 0, None, None, 0.0
+                self._reset()
             start = max(self.offset, stat.st_size - 1024 * 1024)
             with path.open("rb") as stream:
                 stream.seek(start)
                 data = stream.read(1024 * 1024)
-        except OSError:
+        except FileNotFoundError:
+            self._reset()
             return
+        except (OSError, ValueError):
+            return
+        self.stamp = stamp
         last = data.rfind(b"\n")
         if last < 0:
             return
         lines = data[:last].split(b"\n")
         if start > self.offset:
             lines = lines[1:]
-        self.offset, self.stamp = start + last + 1, stamp
+        self.offset = start + last + 1
         for line in lines:
             try:
                 item = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(item, dict) or item.get("type") != "event_msg":
                 continue
@@ -205,6 +235,8 @@ class Transcript:
             if not isinstance(payload, dict):
                 continue
             kind = payload.get("type")
+            if not isinstance(kind, str):
+                continue
             if kind == "token_count":
                 context = context_from(payload)
                 if context is not None:
@@ -214,17 +246,20 @@ class Transcript:
             if state is not None:
                 try:
                     changed = datetime.fromisoformat(item["timestamp"].replace("Z", "+00:00")).timestamp()
-                except (KeyError, TypeError, ValueError, AttributeError):
+                except (KeyError, TypeError, ValueError, AttributeError, OSError, OverflowError):
                     continue
                 self.state, self.changed = state, changed
 
 
 class CodexReader:
-    def __init__(self, directory: Path | None = None):
+    def __init__(self, directory: Path | None = None, *, for_display: bool = True):
+        from .sessions import TmuxLocator
+
         self.dir = directory if directory is not None else home() / "ctally.d"
         self.transcripts: dict[str, tuple[str, Transcript]] = {}
         self.records: dict[str, tuple[tuple, dict]] = {}
-        self.locator = TmuxLocator()
+        # The CLI needs neither saved titles nor background lookups for GUI rows.
+        self.locator = TmuxLocator() if for_display else None
         self.updated: dict[str, float] = {}
         self.titles: dict[str, str] = {}
         self.title_stamp = None
@@ -242,7 +277,7 @@ class CodexReader:
                 for line in stream:
                     try:
                         item = json.loads(line)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(item, dict):
                         continue
@@ -254,7 +289,10 @@ class CodexReader:
         self.titles, self.title_stamp = titles, stamp
 
     def poll(self) -> list[Session]:
-        self._read_titles()
+        from .sessions import Ask, Session, State
+
+        if self.locator:
+            self._read_titles()
         found = []
         started = {}
         files = set()
@@ -272,7 +310,7 @@ class CodexReader:
             if not isinstance(sid, str) or path.name != f"{sid}.json":
                 continue
             owner, pid = value.get("owner_pid"), value.get("pid")
-            if any(type(p) is not int or p < 0 for p in (owner, pid)):
+            if any(type(p) is not int or not 0 <= p < 2**31 for p in (owner, pid)):
                 continue
             if owner and (not system.is_alive(owner) or (value.get("owner_start") and
                     system.started(owner) not in (None, value["owner_start"]))):
@@ -288,7 +326,7 @@ class CodexReader:
             if not isinstance(cwd, str):
                 continue
             updated, began = value.get("updated"), value.get("started")
-            if any(type(v) not in (int, float) or not math.isfinite(v) for v in (updated, began)):
+            if any(type(v) not in (int, float) or not 0 <= v < 2**63 for v in (updated, began)):
                 continue
             state = State.parse(value.get("state", "idle")) if isinstance(value.get("state"), str) else State.IDLE
             context = None
@@ -309,13 +347,14 @@ class CodexReader:
             started[identity] = began
             found.append(Session(identity, state, Path(cwd).name or "Codex", pid=pid,
                                  title=self.titles.get(sid), path=cwd,
-                                 tmux=self.locator.location(identity, pid) if pid else None,
+                                 tmux=self.locator.location(identity, pid) if pid and self.locator else None,
                                  ask=ask, context=context, source="codex", owner_pid=owner))
         keep = {s.id for s in found}
         self.records = {k: v for k, v in self.records.items() if k in files}
         self.transcripts = {k: v for k, v in self.transcripts.items() if "codex:" + k in keep}
         self.updated = {k: v for k, v in self.updated.items() if k in keep}
-        self.locator.forget(keep)
+        if self.locator:
+            self.locator.forget(keep)
         return sorted(found, key=lambda s: (started[s.id], s.id))
 
 
@@ -326,7 +365,7 @@ def main() -> None:
         payload = json.load(sys.stdin)
         if isinstance(payload, dict):
             record(payload, (Path(sys.argv[1]) if len(sys.argv) > 1 else home()) / "ctally.d")
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         pass
     print("{}")
 

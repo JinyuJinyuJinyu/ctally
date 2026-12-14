@@ -12,14 +12,14 @@ import pytest
 
 from conftest import dead_pid
 from ctally import cli, codex, codex_hooks, system
-from ctally.sessions import Context, State, StateReader
+from ctally.sessions import Context, State, StateReader, TmuxLocator
 
 
 @pytest.fixture
 def observer(own_usage_and_prefs, monkeypatch):
     directory = codex_hooks.home() / "ctally.d"
     monkeypatch.setattr(codex, "_process", lambda: (os.getpid(), os.getpid()))
-    monkeypatch.setattr(codex.TmuxLocator, "location", lambda *args: None)
+    monkeypatch.setattr(TmuxLocator, "location", lambda *args: None)
 
     def emit(event, **fields):
         codex.record({"session_id": "one", "hook_event_name": event,
@@ -391,7 +391,7 @@ def test_daemon_survives_losing_its_terminal(observer, monkeypatch, tmp_path, ca
     monkeypatch.setattr(codex, "_process", lambda: (10, 20))
     monkeypatch.setattr(system, "is_alive", lambda pid: pid in alive)
     monkeypatch.setattr(system, "started", starts.get)
-    monkeypatch.setattr(codex.TmuxLocator, "location", lambda *args: "work:0.0")
+    monkeypatch.setattr(TmuxLocator, "location", lambda *args: "work:0.0")
     monkeypatch.setattr(cli, "STATE_DIR", tmp_path / "claude")
     emit("PermissionRequest", tool_name="Bash", tool_input={"command": "npm publish"})
     reader = codex.CodexReader(directory)
@@ -477,3 +477,46 @@ def test_private_app_server_uses_its_parent_codex_terminal(monkeypatch):
     monkeypatch.setattr(system, "tty", lambda pid: "/dev/pts/1" if pid == 30 else None)
     monkeypatch.setattr(system, "tmux_pane", lambda _: None)
     assert codex._process() == (20, 30)
+
+
+@pytest.mark.parametrize("parent,expected", [(1, (20, 0)), (30, (20, 30))])
+def test_macos_uses_one_process_snapshot(monkeypatch, parent, expected):
+    calls = []
+
+    def snapshot(args, timeout):
+        calls.append(args)
+        return (f" 10 20 ?? /bin/sh\n 20 {parent} ?? /Applications/Some Folder/bin/codex\n"
+                " 30 1 ttys003 codex\n 40 1 ttys004 codex\n")
+
+    monkeypatch.setattr(system, "LINUX", False)
+    monkeypatch.setattr(system, "run", snapshot)
+    monkeypatch.setattr(codex.os, "getppid", lambda: 10)
+    monkeypatch.setattr(system, "tmux_pane", lambda _: None)
+    assert codex._process() == expected
+    assert len(calls) == 1 and calls[0][0] == "ps"
+
+
+def test_cli_skips_gui_title_and_pane_lookups(observer, tmp_path, monkeypatch, capsys):
+    _, emit = observer
+    emit("Stop")
+    monkeypatch.setattr(cli, "STATE_DIR", tmp_path / "claude")
+    monkeypatch.setattr(codex.CodexReader, "_read_titles", lambda _: pytest.fail("read GUI titles"))
+    monkeypatch.setattr(TmuxLocator, "location", lambda *_: pytest.fail("started GUI lookup"))
+    cli.main(["status"])
+    assert capsys.readouterr().out == "✓1\n"
+
+
+def test_malformed_records_do_not_block_later_events(observer, tmp_path):
+    directory, emit = observer
+    transcript = tmp_path / "rollout.jsonl"
+    transcript.write_text(event([]) + tokens(10**400) + tokens(100_000))
+    emit("UserPromptSubmit", transcript_path=str(transcript))
+    value = read(directory)
+    (directory / "one.json").write_text(json.dumps({**value, "pending": []}))
+    (directory / "two.json").write_text(json.dumps({**value, "id": "two", "pid": 10**100}))
+    emit("PreModelRequest")
+    reader = codex.CodexReader(directory)
+    [session] = reader.poll()
+    assert session.state is State.WORKING and session.context.percent == 50
+    transcript.unlink()
+    assert reader.poll()[0].context is None

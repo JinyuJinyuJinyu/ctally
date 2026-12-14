@@ -106,7 +106,7 @@ def live_sessions() -> list[Live]:
     for r in unheard:
         found.append(Live(RANK[r.state.value], r.updated, r.state.value, r.pid, r.id,
                           os.path.basename(r.cwd.rstrip("/")) or "?"))
-    codex = CodexReader()
+    codex = CodexReader(for_display=False)
     for session in codex.poll():
         found.append(Live(RANK[session.state.value], codex.updated[session.id], session.state.value,
                           session.pid, session.id, f"[codex] {session.label}", "codex", session.context))
@@ -204,7 +204,7 @@ def stats(days: int, as_json: bool) -> int:
 def list_sessions() -> None:
     contexts = Notes(STATE_DIR / ".status", context_from)
     for session in live_sessions():
-        target = system.tmux_pane(session.pid)
+        target = system.tmux_pane(session.pid) if session.pid else None
         location = (system.tmux_location(target) if target else None) or "-"
         n = agents_running(session.id) if session.source == "claude" else 0
         agents = "-" if n == 0 else "1 agent" if n == 1 else f"{n} agents"
@@ -236,13 +236,22 @@ def jump(current: str | None, client: str | None, here: str | None) -> int:
     for session in live_sessions():
         if session.rank > 1:
             continue
-        target = system.tmux_pane(session.pid)
+        target = system.tmux_pane(session.pid) if session.pid else None
         if target and (target.socket, target.pane) not in seen:
             queue.append((target, session))
             seen.add((target.socket, target.pane))
     if not queue:
         say("CTally: nothing needs you")
         return 0
+
+    # A pane on another server cannot be selected by this client. Only report
+    # it when there are no local targets, or it can block every subsequent jump.
+    if here:
+        local = [(target, session) for target, session in queue if target.socket == here]
+        if not local:
+            say(f"CTally: {queue[0][1].project} is on another tmux server")
+            return 1
+        queue = local
 
     # The one after the pane I'm on, so pressing again moves along the queue.
     at = next((i for i, (target, _) in enumerate(queue)
@@ -252,9 +261,6 @@ def jump(current: str | None, client: str | None, here: str | None) -> int:
     if not here:
         print(f"ctally jump: run it inside tmux (or bind it to a key); next up is "
               f"{session.project} ({session.state})", file=sys.stderr)
-        return 1
-    if target.socket != here:
-        say(f"CTally: {session.project} is on another tmux server")
         return 1
     switch = [binary, "-S", target.socket, "switch-client"] + (["-c", client] if client else []) + ["-t", target.pane]
     if system.run(switch) is None:

@@ -538,8 +538,8 @@ class Controller:
         """What a session waiting on me asks, then the choices its tmux pane shows, which answer
         it there. Outside tmux, or with no choices to be read on its screen, what's known of it,
         and the way to its terminal instead. Says whether it found the choices."""
-        target = system.tmux_pane(session.pid) if session.pid > 0 else None
-        asked = answer.read(target) if target and session.source == "claude" else None
+        target = system.tmux_pane(session.pid) if session.source == "claude" and session.pid > 0 else None
+        asked = answer.read(target) if target else None
         ask = session.ask
         # The tool or plan as asked says more than "Do you want to proceed?"; for questions, the
         # screen says which one is up now, or that the answers are ready to send.

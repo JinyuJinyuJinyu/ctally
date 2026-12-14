@@ -183,6 +183,10 @@ class Row(NamedTuple):
     ask: str = ""       # what it waits on me for: "Allow Bash(npm publish)?", or empty
     details: tuple = () # its agents up close, a Detail a line, while opened up
 
+    @property
+    def can_answer(self) -> bool:
+        return self.session.source == "claude" and bool(self.tmux)
+
 
 def matches(row: Row, query: str) -> bool:
     """Whether a row has every word of a search, whatever their case: in its session's name, its
@@ -999,7 +1003,7 @@ class TallyView(QWidget):
         """Whether a point is on what a session asks me: its row's line for it, or the caption
         that says it under its badge."""
         row = self._rows[index]
-        if not row.ask:
+        if not row.ask or row.session.source == "codex":
             return False
         if self.is_list:
             line = self._lines(self._row_rect(index), row).get("ask")
@@ -1173,7 +1177,7 @@ class TallyView(QWidget):
             lines += ["", session.ask.summary]
             lines += [line for line in session.ask.detail.splitlines() if line.strip() and line != session.ask.summary]
             if session.source != "codex":
-                lines.append("Click the amber line to answer from here." if row.tmux and session.source == "claude"
+                lines.append("Click the amber line to answer from here." if row.can_answer
                              else "Click the session to answer in its terminal.")
         if session.source == "codex":
             lines.append("Click to open this task in Codex and continue the conversation.")
@@ -1667,7 +1671,7 @@ class TallyView(QWidget):
         lines = self._lines(rect, row)
         if "ask" in lines:
             line = lines["ask"].adjusted(TallyView.TEXT_X, 0, 0, 0)
-            if row.tmux:            # in tmux, it can be answered from here
+            if row.can_answer:
                 line.setWidth(line.width() - self._draw_answer_chip(painter, line.right(), line.center().y()) - 6)
             draw_text(painter, row.ask, line, self.fonts.agent, ACCENT[State.WAITING])
         if "agents" in lines:

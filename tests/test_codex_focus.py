@@ -3,6 +3,7 @@ from dataclasses import replace
 import json
 import os
 import shlex
+import subprocess
 import sys
 import threading
 
@@ -93,10 +94,12 @@ def test_real_launch_preserves_quoted_paths_and_codex_home(tmp_path, monkeypatch
     tools.mkdir()
     output = tmp_path / "launched.json"
     terminal = tools / "x-terminal-emulator"
-    terminal.write_text(f"#!{sys.executable}\nimport os, sys\nos.execvp(sys.argv[2], sys.argv[2:])\n")
+    terminal.write_text('#!/bin/sh\nshift\nexec "$@"\n')
     binary = tools / "codex"
-    binary.write_text(f"#!{sys.executable}\nimport os, sys, json\nfrom pathlib import Path\n"
-                      f"Path({str(output)!r}).write_text(json.dumps([sys.argv[1:], os.getcwd(), os.environ['CODEX_HOME']]))\n")
+    # A shell wrapper works even when the Python executable's path contains spaces.
+    script = ("import os, sys, json\nfrom pathlib import Path\n"
+              f"Path({str(output)!r}).write_text(json.dumps([sys.argv[1:], os.getcwd(), os.environ['CODEX_HOME']]))")
+    binary.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, "-c", script]) + ' "$@"\n')
     terminal.chmod(0o755)
     binary.chmod(0o755)
     project = tmp_path / "project 'quoted' $(touch UNWANTED)"
@@ -106,8 +109,24 @@ def test_real_launch_preserves_quoted_paths_and_codex_home(tmp_path, monkeypatch
     monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
     monkeypatch.setattr(system, "MAC", False)
     monkeypatch.setattr(system, "LINUX", True)
+    # Wait for the actual child and the finished write, even on a cold Python start.
+    children = []
+    popen = subprocess.Popen
+
+    def launch(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(focus.subprocess, "Popen", launch)
     focus._open_session_now(replace(TASK, path=str(project)), 0)
-    assert wait_for(output.exists)
+    [child] = children
+    try:
+        assert child.wait(timeout=30) == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
     assert json.loads(output.read_text()) == [["resume", "--", SID], str(project), str(codex_home)]
     assert not (project / "UNWANTED").exists()
 

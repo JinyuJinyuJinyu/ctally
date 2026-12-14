@@ -245,7 +245,7 @@ started inside it.
   comes forward, or a new Terminal window attaches to it if no tab shows it.
 - **prefix + J jumps to the session that needs you**, without touching the mouse: waiting sessions first,
   then finished ones, longest-waiting first, passing over those stopped by the usage limit. Press it again
-  for the next one.
+  for the next pane on the same tmux server. Multiple tasks in one pane count as one stop.
 - **The counts sit in tmux's status line** (`!1 ▶2 ✓5`: waiting, working, done), and they change the moment a
   session does. Your plan's session and week usage follow them (`5h 71% 7d 49%`).
 
@@ -374,6 +374,8 @@ Restart Codex, then open **`/hooks`**. The first screen lists events such as `Se
 **`CTally · <event>`**: review the command containing `-m ctally.codex`, then press **t** to trust
 it. Repeat for CTally's other events. An older installation may show **Unnamed hook** instead;
 identify it by that command, or rerun `ctally setup --codex` to add the names.
+If you see `hook timed out after 3s`, rerun setup after upgrading to apply the 10-second timeout,
+then restart Codex and review the updated hooks.
 
 Codex skips untrusted hooks, so no sessions appear until they are trusted and a lifecycle event runs. This integration
 targets the current [Codex lifecycle hooks](https://developers.openai.com/codex/hooks), with

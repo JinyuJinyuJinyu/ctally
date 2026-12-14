@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
 import tempfile
 from pathlib import Path
-
-from .claude_hooks import SettingsError, backup
 
 EVENTS = ("SessionStart", "UserPromptSubmit", "PreModelRequest", "PreToolUse",
           "PermissionRequest", "PostToolUse", "Stop", "Interrupt", "SessionEnd")
@@ -24,10 +23,16 @@ def is_ours(handler: dict) -> bool:
         args = shlex.split(handler.get("command", ""))
     except ValueError:
         return False
-    return any(args[i:i + 2] == ["-m", "ctally.codex"] for i in range(len(args) - 1))
+    # Only the Python invocation we install. A wrapper or a compound command
+    # mentioning our module may also do unrelated work.
+    return (len(args) in (3, 4) and args[1:3] == ["-m", "ctally.codex"]
+            and (args[0] == sys.executable or re.fullmatch(r"python(?:[0-9.]+t?)?", Path(args[0]).name) is not None)
+            and (len(args) == 3 or Path(args[3]).is_absolute()))
 
 
 def configure(settings: dict, install: bool, command: str) -> dict:
+    from .claude_hooks import SettingsError
+
     updated = json.loads(json.dumps(settings))
     hooks = updated.get("hooks", {})
     if not isinstance(hooks, dict):
@@ -53,7 +58,7 @@ def configure(settings: dict, install: bool, command: str) -> dict:
         for event in EVENTS:
             hooks.setdefault(event, []).append({"hooks": [
                 {"type": "command", "command": command,
-                 "statusMessage": f"CTally · {event}", "timeout": 3}]})
+                 "statusMessage": f"CTally · {event}", "timeout": 10}]})
     if hooks:
         updated["hooks"] = hooks
     else:
@@ -62,6 +67,8 @@ def configure(settings: dict, install: bool, command: str) -> dict:
 
 
 def update(install: bool, path: Path | None = None) -> str:
+    from .claude_hooks import SettingsError, backup
+
     path = path if path is not None else home() / "hooks.json"
     try:
         text = path.read_text(encoding="utf-8")
@@ -69,7 +76,7 @@ def update(install: bool, path: Path | None = None) -> str:
         if not install:
             return ""
         text = None
-    except OSError as error:
+    except (OSError, UnicodeError) as error:
         raise SettingsError(f"Can't read {path} ({error}); left it alone.") from error
     try:
         settings = json.loads(text) if text is not None else {}

@@ -44,6 +44,8 @@ def test_update_backup_symlink_and_uninstall(tmp_path):
     assert path.is_symlink()
     added = json.loads(target.read_text())
     assert set(codex_hooks.EVENTS) <= set(added["hooks"])
+    for groups in added["hooks"].values():
+        assert groups[-1]["hooks"][0]["timeout"] == 10
     assert len(list(tmp_path.glob("hooks.json.bak.*"))) == 1
     codex_hooks.update(True, path)
     assert len(list(tmp_path.glob("hooks.json.bak.*"))) == 1
@@ -62,3 +64,16 @@ def test_codex_setup_does_not_install_claude_hooks(monkeypatch, own_usage_and_pr
     assert (codex_hooks.home() / "hooks.json").exists()
     assert "/hooks" in capsys.readouterr().out
     assert not (codex_hooks.home() / "config.toml").exists()
+
+
+def test_upgrade_short_timeout_keeps_unrelated_commands():
+    other = [{"type": "command", "command": command} for command in
+             ("echo -m ctally.codex", COMMAND + " && echo done", "wrapper " + COMMAND)]
+    original = {"hooks": {"Stop": [{"hooks": other}]}}
+    old = codex_hooks.configure(original, True, COMMAND)
+    old["hooks"]["Stop"][-1]["hooks"][0]["timeout"] = 3
+    updated = codex_hooks.configure(old, True, COMMAND)
+    kept, installed = updated["hooks"]["Stop"]
+    assert kept["hooks"] == other
+    assert installed["hooks"][0]["timeout"] == 10
+    assert codex_hooks.configure(updated, False, COMMAND) == original
