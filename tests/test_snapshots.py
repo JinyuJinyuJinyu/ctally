@@ -65,6 +65,14 @@ def window(panes: list[dict], index: int = 0, name: str = "claude", active: bool
             "auto_rename": False, "panes": panes}
 
 
+def fake_claude(folder: Path) -> tuple[Path, Path]:
+    """A claude that only notes where it was started and with what, and where it notes it."""
+    record, fake = folder / "started.txt", folder / "fake-claude"
+    fake.write_text(f"#!/bin/sh\necho \"$PWD: $*\" >> '{record}'\n")
+    fake.chmod(0o755)
+    return record, fake
+
+
 # MARK: Which options a session is resumed with
 
 def test_options_keep_the_settings_and_drop_what_picks_a_session():
@@ -72,6 +80,27 @@ def test_options_keep_the_settings_and_drop_what_picks_a_session():
     assert options(["-c", "--model", "opus", "fix the tests"]) == ["--model", "opus"]
     assert options(["--add-dir", "a", "b", "--print", "q"]) == ["--add-dir", "a", "b"]
     assert options(["--name=cb5", "--effort", "high", "--", "--model", "x"]) == ["--effort", "high"]
+
+
+def test_options_keep_what_each_takes_and_no_more():
+    # One that takes a value keeps it, and one that takes several keeps them all; a prompt
+    # after either isn't theirs.
+    assert options(["--autocompact", "300000", "--model", "opus"]) == ["--autocompact", "300000", "--model", "opus"]
+    assert options(["--plugin-dir", "./mine", "fix the tests"]) == ["--plugin-dir", "./mine"]
+    assert options(["--tools", "Bash", "Edit", "--brief", "fix the tests"]) == ["--tools", "Bash", "Edit", "--brief"]
+    assert options(["--debug", "--verbose"]) == ["--debug", "--verbose"]
+    assert options(["--dangerously-skip-permissions", "fix the tests"]) == ["--dangerously-skip-permissions"]
+    assert options(["--append-system-prompt", "be brief, please"]) == ["--append-system-prompt", "be brief, please"]
+
+
+def test_an_option_it_does_not_know_is_kept_only_when_it_is_clear_what_it_takes():
+    assert options(["--new-flag"]) == ["--new-flag"]
+    assert options(["--new-flag", "--model", "opus"]) == ["--new-flag", "--model", "opus"]
+    assert options(["--new-thing=42", "--model", "opus"]) == ["--new-thing=42", "--model", "opus"]
+    # What follows could be its value, or a prompt: without it the option would take the next
+    # for its own, and with it a prompt would be sent again.
+    assert options(["--new-thing", "42", "--model", "opus"]) == ["--model", "opus"]
+    assert options(["--new-flag", "fix the tests"]) == []
 
 
 def test_what_a_pane_gets_typed_into_it(places, tmp_path):
@@ -133,12 +162,14 @@ def test_kept_as_many_days_as_set(tmp_path):
 
 
 def test_how_often_and_how_long_as_set_within_bounds():
-    assert snapshots.minutes(2) == 2 and snapshots.minutes(15) == 15 and snapshots.minutes(7.9) == 7
-    assert snapshots.minutes(0) == 1 and snapshots.minutes(-5) == 1 and snapshots.minutes(500) == 60
-    assert snapshots.minutes(float("inf")) == 60
+    # Half an hour to eight hours: oftener than that fills the folder with little that's new.
+    assert snapshots.minutes(30) == 30 and snapshots.minutes(90) == 90 and snapshots.minutes(240.9) == 240
+    assert snapshots.minutes(0) == 30 and snapshots.minutes(-5) == 30 and snapshots.minutes(5000) == 480
+    assert snapshots.minutes(2) == 30                   # set when it could be every 2 minutes
+    assert snapshots.minutes(float("inf")) == 480
     # A file anyone can edit: what isn't a number is the default.
     for odd in ("10", None, True, [], float("nan")):
-        assert snapshots.minutes(odd) == 2 and snapshots.days(odd) == 3, odd
+        assert snapshots.minutes(odd) == 30 and snapshots.days(odd) == 3, odd
     assert snapshots.days(3) == 3 and snapshots.days(14) == 14
     assert snapshots.days(0) == 1 and snapshots.days(365) == 30
 
@@ -159,6 +190,20 @@ def test_the_one_to_restore(tmp_path, monkeypatch):
     assert store.pick({"fresh"}, boot) == newer
 
 
+def test_the_same_boot_though_the_clock_was_put_right(tmp_path, monkeypatch):
+    # Where a boot is told by when the computer started, that moves a little with the clock.
+    store = Snapshots(tmp_path)
+    monkeypatch.setattr(snapshots, "boot_id", lambda: "1793143150")
+    store.marker.write_text("1793143151")
+    assert store.restored_this_boot()
+    store.marker.write_text("1793100000")
+    assert not store.restored_this_boot()
+    monkeypatch.setattr(snapshots, "boot_id", lambda: "0b0d7f0e-52a5-4b6e-9d0b-3f6f8f1f2a11")
+    assert not store.restored_this_boot()
+    store.marker.write_text("0b0d7f0e-52a5-4b6e-9d0b-3f6f8f1f2a11")
+    assert store.restored_this_boot()
+
+
 # MARK: Noting tmux as it is
 
 def test_a_snapshot_notes_each_pane_and_what_claude_code_runs_there(private_tmux, places, tmp_path):
@@ -166,7 +211,8 @@ def test_a_snapshot_notes_each_pane_and_what_claude_code_runs_there(private_tmux
     work = tmp_path / "work"
     work.mkdir()
     private_tmux("-f", "/dev/null", "new-session", "-d", "-s", "cb", "-n", "claude", "-c", str(work),
-                 "-x", "120", "-y", "40", sys.executable, str(claude), "--resume", "s1", "--dangerously-skip-permissions")
+                 "-x", "120", "-y", "40", sys.executable, str(claude), "--resume", "s1", "--dangerously-skip-permissions",
+                 "--append-system-prompt", "be brief, please", "--add-dir", str(tmp_path / "my folder"))
     private_tmux("split-window", "-t", "cb:0", "-c", str(work), sys.executable, str(claude), "attach", "f2b0a87f")
     private_tmux("new-window", "-t", "cb:1", "-n", "notes", "-c", str(work))
     first = private_tmux.pid_in("cb:0.0")
@@ -181,7 +227,9 @@ def test_a_snapshot_notes_each_pane_and_what_claude_code_runs_there(private_tmux
     assert (claude_window["index"], claude_window["name"], len(claude_window["panes"])) == (0, "claude", 2)
     resumed, attached = (p["claude"] for p in claude_window["panes"])
     assert resumed == {"session_id": "s1", "name": "cb1", "name_source": "user", "cwd": str(work),
-                       "args": ["--dangerously-skip-permissions"], "had_transcript": True}
+                       "args": ["--dangerously-skip-permissions", "--append-system-prompt", "be brief, please",
+                                "--add-dir", str(tmp_path / "my folder")],     # each one whole, spaces and all
+                       "had_transcript": True}
     assert attached == {"job_id": "f2b0a87f", "job_name": "cb7 saves", "job_session_id": "s7",
                         "session_id": None, "name": "cb7 saves", "cwd": str(work), "args": [], "attach": True}
     assert notes["name"] == "notes" and "claude" not in notes["panes"][0]
@@ -221,9 +269,11 @@ def test_a_restore_makes_what_is_missing_and_starts_claude_code_in_it(private_tm
     said = []
     done = restore(store, Tmux(private_tmux.name), places=places, wait=0, claude=str(fake),
                    settle=0.5, stagger=0, say=said.append)
-    assert done.made == ["cb"]
-    assert sorted(done.skipped) == ["lost: no folder " + str(tmp_path / "not-mounted"),
-                                    "running: a tmux session of that name is running"]
+    assert done.made == ["cb", "lost"]
+    assert done.skipped == ["running: a tmux session of that name is running"]
+    # A plain shell whose folder is gone opens in the nearest one above it, and says so.
+    assert private_tmux.pane("lost:0.0", "#{pane_current_path}") == str(tmp_path)
+    assert f"lost:0.0  (no folder {tmp_path / 'not-mounted'}: opens in {tmp_path})" in said
     assert private_tmux("list-windows", "-t", "cb", "-F", "#{window_index} #{window_name} #{window_panes}") \
         .splitlines() == ["0 claude 2", "3 notes 1"]
     assert private_tmux("display-message", "-p", "-t", "cb", "#{window_index}") == "3"     # the active window
@@ -234,7 +284,242 @@ def test_a_restore_makes_what_is_missing_and_starts_claude_code_in_it(private_tm
     assert store.restored_this_boot()
 
 
-def test_a_dry_run_changes_nothing(private_tmux, places, tmp_path):
+def test_one_that_cannot_be_made_does_not_stop_the_rest_and_is_not_left_half_made(private_tmux, places, tmp_path):
+    private_tmux.new_session("running")
+    record = tmp_path / "typed.txt"
+    fake = tmp_path / "fake-claude"
+    fake.write_text(f"#!/bin/sh\necho \"$*\" >> '{record}'\n")
+    fake.chmod(0o755)
+    transcript(places, "s1")
+    transcript(places, "s2")
+    here = str(tmp_path)
+    store = Snapshots(tmp_path / "state")
+    store.save([
+        # Its second window can't be made: the first has that place.
+        {"name": "half", "windows": [window([pane(here, {"session_id": "s1", "cwd": here, "args": []})]),
+                                     window([pane(here)], index=0, name="again")]},
+        {"name": "empty", "windows": [window([])]},
+        # A window caught as it closed, with no pane in it, is left out; the rest is made.
+        {"name": "whole", "windows": [window([], index=0, name="closing"),
+                                      window([pane(here, {"session_id": "s2", "cwd": here, "args": []})], index=1)]},
+    ], 1000)
+    done = restore(store, Tmux(private_tmux.name), places=places, wait=0, claude=str(fake), settle=0.5, stagger=0)
+    assert done.made == ["whole"] and done.started == ["whole:1.0"]
+    assert [why.split(":")[0] for why in done.skipped] == ["half", "empty"], done.skipped
+    assert sorted(private_tmux("list-sessions", "-F", "#{session_name}").split()) == ["running", "whole"]
+    assert private_tmux("list-windows", "-t", "whole", "-F", "#{window_index}").split() == ["1"]
+    assert wait_for(lambda: record.exists() and record.read_text().splitlines() == ["--resume s2"], timeout=10)
+    assert store.restored_this_boot()
+    # Nothing made, nothing restored: the one to bring back is still the one from before.
+    again = Snapshots(tmp_path / "other")
+    again.save([{"name": "empty", "windows": [window([])]}], 1000)
+    assert restore(again, Tmux(private_tmux.name), places=places, wait=0).made == []
+    assert not again.restored_this_boot()
+
+
+def test_only_the_tmux_session_whose_claude_code_needs_a_folder_waits_for_it(private_tmux, places, tmp_path,
+                                                                             monkeypatch):
+    private_tmux.new_session("running")
+    record, fake = fake_claude(tmp_path)
+    monkeypatch.setattr(snapshots, "MOUNTS", (str(tmp_path / "mnt"),))      # where disks are put
+    here, late = tmp_path / "here", tmp_path / "mnt" / "disk" / "project"
+    here.mkdir()
+    transcript(places, "s1")
+    transcript(places, "s2")
+    store = Snapshots(tmp_path / "state")
+    store.save([
+        {"name": "slow", "windows": [window([pane(str(late), {"session_id": "s1", "name": "cb1", "cwd": str(late),
+                                                              "args": []})])]},
+        {"name": "ready", "windows": [window([
+            pane(str(here), {"session_id": "s2", "name": "cb2", "cwd": str(here), "args": []}),
+            pane(str(tmp_path / "gone" / "build"), index=1, active=False)])]},      # a shell's folder: not waited for
+    ], 1000)
+    seen, said = [], []
+
+    def mounted() -> None:
+        """The disk comes up once the others are back and it's being waited for, not before."""
+        wait_for(lambda: any(line.startswith("waiting") for line in said), timeout=30)
+        seen.append(sorted(private_tmux("list-sessions", "-F", "#{session_name}").split()))
+        late.mkdir(parents=True)
+    threading.Thread(target=mounted, daemon=True).start()
+    done = restore(store, Tmux(private_tmux.name), places=places, wait=60, claude=str(fake), settle=0.5, stagger=0,
+                   say=said.append)
+    assert seen == [["ready", "running"]]                       # made at once, while the other waited
+    assert done.made == ["ready", "slow"] and done.skipped == []
+    assert done.started == ["ready:0.0  cb2", "slow:0.0  cb1"]
+    assert f"waiting up to 60 s for 1 folder(s): {late}" in said
+    assert private_tmux.pane("ready:0.1", "#{pane_current_path}") == str(tmp_path)
+    assert wait_for(lambda: record.exists() and sorted(record.read_text().splitlines()) == sorted(
+        [f"{here}: --resume s2", f"{late}: --resume s1"]), timeout=10), record.read_text() if record.exists() else ""
+
+
+def test_a_folder_may_yet_come_or_is_gone_for_good(tmp_path, monkeypatch):
+    from ctally.snapshots import _may_come
+    (tmp_path / "projects" / "kept").mkdir(parents=True)
+    (tmp_path / "empty").mkdir()
+    monkeypatch.setattr(snapshots, "FSTAB", tmp_path / "no-fstab")
+    # Anywhere else than where disks go, a folder that isn't there was deleted, whatever is
+    # or isn't left beside it.
+    assert not _may_come(str(tmp_path / "projects" / "removed"))
+    assert not _may_come(str(tmp_path / "empty" / "removed" / "deeper"))
+    assert not _may_come("/ctally-no-such-top-folder/project")
+
+    # Where disks are put: with no disk on the way down to it, one may yet be put there.
+    assert _may_come("/Volumes/ctally-no-such-disk/project") and _may_come("/mnt/ctally-no-such-disk/project")
+    assert _may_come("/media/someone/ctally-no-such-disk/project")
+    assert _may_come("/run/media/someone/ctally-no-such-disk/project")     # though /run/media isn't there yet
+    volumes = tmp_path / "Volumes"
+    (volumes / "data" / "kept").mkdir(parents=True)
+    (volumes / "someone" / "disk" / "kept").mkdir(parents=True)
+    monkeypatch.setattr(snapshots, "MOUNTS", (str(volumes),))
+    assert _may_come(str(volumes / "other" / "project"))
+    assert _may_come(str(volumes / "data" / "project"))                 # a place left there, no disk on it
+    assert _may_come(str(volumes / "someone" / "disk" / "project"))
+    assert not _may_come(str(volumes))
+    # With its disk there, a folder missing from it was deleted.
+    mounted = {str(volumes / "data"), str(volumes / "someone" / "disk")}
+    monkeypatch.setattr(snapshots.os.path, "ismount", lambda path: str(path) in mounted)
+    assert not _may_come(str(volumes / "data" / "project"))
+    assert not _may_come(str(volumes / "someone" / "disk" / "project" / "deeper"))
+    assert _may_come(str(volumes / "someone" / "other" / "project"))
+
+
+def test_a_disk_of_the_computer_s_own_is_told_from_its_fstab(tmp_path, monkeypatch):
+    from ctally.snapshots import _awaited, _listed_disks, _may_come
+    data, spaced = tmp_path / "data", tmp_path / "my disk"
+    data.mkdir()                                        # where it goes: there, and empty until it's mounted
+    fstab = tmp_path / "fstab"
+    fstab.write_text(f"# /etc/fstab\nUUID=1 / ext4 errors=remount-ro 0 1\nUUID=2 {data}/ ext4 defaults 0 2\n"
+                     + f"/dev/sdb1 {spaced} ext4 defaults 0 2\n".replace("my disk", "my\\040disk")
+                     + f"UUID=3 none swap sw 0 0\n# UUID=4 {tmp_path}/off ext4 defaults 0 2\n")
+    monkeypatch.setattr(snapshots, "FSTAB", fstab)
+    assert _listed_disks() == [str(data), str(spaced)]
+    assert _may_come(str(data / "project")) and _may_come(str(spaced / "project"))
+    assert not _may_come(str(tmp_path / "off" / "project")) and not _may_come(str(tmp_path / "database" / "x"))
+    # The place itself is there before the disk is, and isn't the folder meant.
+    assert _awaited(str(data)) and not _awaited(str(tmp_path))
+    monkeypatch.setattr(snapshots.os.path, "ismount", lambda path: str(path) == str(data))
+    assert not _may_come(str(data / "project")) and not _awaited(str(data))
+    monkeypatch.setattr(snapshots, "FSTAB", tmp_path / "no-fstab")
+    assert _listed_disks() == []
+
+
+def test_a_session_is_not_started_where_its_disk_goes_before_the_disk_is_there(private_tmux, places, tmp_path,
+                                                                               monkeypatch):
+    """The place for a disk is a folder too, an empty one, until the disk is on it."""
+    private_tmux.new_session("running")
+    record, fake = fake_claude(tmp_path)
+    data = tmp_path / "data"
+    data.mkdir()
+    fstab = tmp_path / "fstab"
+    fstab.write_text(f"UUID=2 {data} ext4 defaults 0 2\n")
+    monkeypatch.setattr(snapshots, "FSTAB", fstab)
+    transcript(places, "s1")
+    store = Snapshots(tmp_path / "state")
+    store.save([{"name": "cb", "windows": [window([pane(str(data), {"session_id": "s1", "name": "cb1",
+                                                                    "cwd": str(data), "args": []})])]}], 1000)
+    said = []
+    assert restore(store, Tmux(private_tmux.name), places=places, dry_run=True, say=said.append).made == ["cb"]
+    assert said[1:] == [f"cb:0.0  claude --resume s1  cb1  (no disk on {data} yet: waited for)"]
+    said.clear()
+    done = restore(store, Tmux(private_tmux.name), places=places, wait=3, claude=str(fake), settle=0.5, stagger=0,
+                   say=said.append)
+    assert done.made == ["cb"] and done.started == []
+    assert f"waiting up to 3 s for 1 folder(s): {data}" in said
+    assert f"typed cb:0.0  cb1  (no disk on {data} yet: not started)" in said
+    time.sleep(0.5)
+    assert not record.exists()
+
+
+def test_a_folder_that_cannot_be_looked_into_is_no_trouble(tmp_path):
+    """Under a folder that isn't mine to enter, a path can't be told to be there or not."""
+    from ctally.snapshots import _may_come, _nearest
+    locked = tmp_path / "locked"
+    (locked / "inner").mkdir(parents=True)
+    locked.chmod(0)
+    try:
+        assert _nearest(str(locked / "inner" / "gone")) in (str(locked), str(locked / "inner"))
+        assert not _may_come(str(locked / "inner" / "gone"))
+    finally:
+        locked.chmod(0o700)
+
+
+def test_a_deleted_folder_is_not_waited_for(private_tmux, places, tmp_path):
+    private_tmux.new_session("running")
+    record, fake = fake_claude(tmp_path)
+    removed = tmp_path / "removed"                              # beside the rest of the test's files
+    transcript(places, "s1")
+    store = Snapshots(tmp_path / "state")
+    store.save([{"name": "cb", "windows": [window([pane(str(removed), {"session_id": "s1", "name": "cb1",
+                                                                       "cwd": str(removed), "args": []})])]}], 1000)
+    said, began = [], time.monotonic()
+    done = restore(store, Tmux(private_tmux.name), places=places, wait=60, claude=str(fake), settle=0.5, stagger=0,
+                   say=said.append)
+    assert time.monotonic() - began < 20 and not any(line.startswith("waiting") for line in said)
+    assert done.made == ["cb"] and done.started == [] and done.skipped == []
+    assert f"typed cb:0.0  cb1  (no folder {removed}: not started)" in said
+    time.sleep(0.5)
+    assert not record.exists()
+
+
+def test_a_folder_that_never_comes_leaves_its_session_typed_and_not_started(private_tmux, places, tmp_path,
+                                                                            monkeypatch):
+    """Never Claude Code in the wrong folder, and no tmux session left out for one folder's sake."""
+    private_tmux.new_session("running")
+    record, fake = fake_claude(tmp_path)
+    monkeypatch.setattr(snapshots, "MOUNTS", (str(tmp_path / "mnt"),))      # where disks are put
+    here, never = tmp_path / "here", tmp_path / "mnt" / "other" / "project"
+    here.mkdir()
+    never.parent.mkdir(parents=True)    # where a disk goes that never gets there
+    transcript(places, "s1")
+    transcript(places, "s2")
+    job(places, "f2b0a87f", "s7", "cb7", str(never))
+    store = Snapshots(tmp_path / "state")
+    store.save([{"name": "cb", "windows": [window([
+        pane(str(never), {"session_id": "s1", "name": "cb1", "cwd": str(never), "args": ["--model", "opus"]}),
+        pane(str(here), {"session_id": "s2", "name": "cb2", "cwd": str(here), "args": []}, index=1, active=False),
+        # A look at a background job needs no folder of its own.
+        pane(str(never), {"job_id": "f2b0a87f", "job_name": "cb7", "session_id": None, "cwd": str(never),
+                          "args": [], "attach": True}, index=2, active=False)])]}], 1000)
+    said, began = [], time.monotonic()
+    done = restore(store, Tmux(private_tmux.name), places=places, wait=3, claude=str(fake), settle=0.5, stagger=0,
+                   say=said.append)
+    assert 3 <= time.monotonic() - began < 20                   # waited for, as long as it was told to
+    assert done.made == ["cb"] and done.skipped == []
+    assert done.started == ["cb:0.1  cb2", "cb:0.2  background job cb7"]
+    assert f"typed cb:0.0  cb1  (no folder {never}: not started)" in said
+    assert private_tmux.pane("cb:0.0", "#{pane_current_path}") == str(never.parent)
+    # The way to its folder and the session are typed there, for when the folder is back.
+    typed = "".join(f"cd {never} && {fake} --resume s1 --model opus".split())
+    shown = lambda: "".join(private_tmux("capture-pane", "-p", "-J", "-t", "cb:0.0").split())
+    assert wait_for(lambda: typed in shown(), timeout=10), shown()
+    assert wait_for(lambda: record.exists() and sorted(record.read_text().splitlines()) == sorted(
+        [f"{here}: --resume s2", f"{never.parent}: attach f2b0a87f"]), timeout=10), record.read_text() if record.exists() else ""
+    assert store.restored_this_boot()
+
+
+def test_a_session_started_by_hand_while_a_folder_was_waited_for_is_left_alone(private_tmux, places, tmp_path,
+                                                                               monkeypatch):
+    private_tmux.new_session("running")
+    monkeypatch.setattr(snapshots, "MOUNTS", (str(tmp_path / "mnt"),))
+    late = tmp_path / "mnt" / "disk" / "late"
+    transcript(places, "s1")
+    transcript(places, "s2")
+    store = Snapshots(tmp_path / "state")
+    store.save([{"name": "mine", "windows": [window([pane(str(late), {"session_id": "s1", "cwd": str(late), "args": []})])]},
+                {"name": "slow", "windows": [window([pane(str(late), {"session_id": "s2", "cwd": str(late), "args": []})])]}],
+               1000)
+
+    def meanwhile() -> None:
+        time.sleep(0.5)
+        private_tmux.new_session("mine")
+        late.mkdir(parents=True)
+    threading.Thread(target=meanwhile, daemon=True).start()
+    done = restore(store, Tmux(private_tmux.name), places=places, wait=20, claude="true", settle=0.2, stagger=0)
+    assert done.made == ["slow"] and done.skipped == ["mine: a tmux session of that name is running"]
+
+
+def test_a_dry_run_changes_nothing(private_tmux, places, tmp_path, monkeypatch):
     private_tmux.new_session("running")
     store = Snapshots(tmp_path / "state")
     store.save([{"name": "cb", "windows": [window([pane(str(tmp_path))])]}], 1000)
@@ -243,6 +528,20 @@ def test_a_dry_run_changes_nothing(private_tmux, places, tmp_path):
     assert done.made == ["cb"] and private_tmux("has-session", "-t", "=cb", check=False) == ""
     assert "cb" not in private_tmux("list-sessions", "-F", "#{session_name}").split()
     assert not store.restored_this_boot()
+    # It says what would wait for its folder, and what would open somewhere else.
+    transcript(places, "s1")
+    gone, disk = tmp_path / "gone", tmp_path / "mnt" / "disk"
+    monkeypatch.setattr(snapshots, "MOUNTS", (str(tmp_path / "mnt"),))
+    other = Snapshots(tmp_path / "other")
+    other.save([{"name": "cb", "windows": [window([
+        pane(str(disk / "late"), {"session_id": "s1", "name": "cb1", "cwd": str(disk / "late"), "args": []}),
+        pane(str(gone), {"session_id": "s1", "name": "cb1", "cwd": str(gone), "args": []}, index=1, active=False),
+        pane(str(gone / "build"), index=2, active=False)])]}], 1000)
+    said = []
+    assert restore(other, Tmux(private_tmux.name), places=places, wait=30, dry_run=True, say=said.append).made == ["cb"]
+    assert said[1:] == [f"cb:0.0  claude --resume s1  cb1  (no folder {disk / 'late'} yet: waited for)",
+                        f"cb:0.1  cd {gone} && claude --resume s1  cb1  (no folder {gone}: not started)",
+                        f"cb:0.2  shell  (no folder {gone / 'build'}: opens in {tmp_path})"]
 
 
 def test_the_app_finds_what_there_is_to_restore_and_takes_snapshots(private_tmux, places, tmp_path):
@@ -256,6 +555,13 @@ def test_the_app_finds_what_there_is_to_restore_and_takes_snapshots(private_tmux
     store.save([{"name": "gone", "windows": [window([pane(str(tmp_path))])]}], 1000)
     path, saved = keeper.restorable()
     assert saved == 1000 and store.load(path)["sessions"][0]["name"] == "gone"
+
+
+def test_with_no_snapshots_the_menu_does_not_ask_tmux(places, tmp_path):
+    class NotAsked:
+        def sessions(self, timeout: float = 10) -> set:
+            raise AssertionError("tmux was asked")
+    assert Keeper(Snapshots(tmp_path / "state"), NotAsked(), places, log=lambda _: None).restorable() is None
 
 
 def test_the_app_takes_over_from_ccsnap_and_restores_in_the_background(private_tmux, places, tmp_path, monkeypatch):

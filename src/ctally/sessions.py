@@ -1043,7 +1043,7 @@ class StateReader:
 
         @property
         def alive(self) -> bool:
-            return system.is_alive(self.pid)
+            return system.is_alive(self.pid, since=self.modified)
 
     def __init__(self, directory: Path = STATE_DIR, projects: Path = PROJECTS_DIR, registry: Path | None = None,
                  viewers: Viewers | None = None):
@@ -1126,10 +1126,15 @@ class StateReader:
             return [self._snapshot(n) for n in sorted(live, key=age)] + codex
         # Nothing is running. A finished turn still deserves to be on screen when I come
         # back; a dead session's "working" means only that it was killed.
-        return [self._snapshot(n) for n in sorted(self.cache, key=age) if self.cache[n].state is State.DONE]
+        return [self._snapshot(n, gone=True) for n in sorted(self.cache, key=age)
+                if self.cache[n].state is State.DONE]
 
-    def _snapshot(self, name: str) -> Session:
-        if name not in self.cache:
+    def _snapshot(self, name: str, gone: bool = False) -> Session:
+        """`gone`: its process is, so the number in its note leads nowhere, or after a restart
+        to whatever process has it now."""
+        # Listed but not heard from: the hooks have no note on it, or only one from a process
+        # gone since, before the session was resumed in another (after a restart, say).
+        if name in self.unheard:
             return self._listed(self.unheard[name])
         entry = self.cache[name]
         state, limited = entry.state, entry.limited
@@ -1146,11 +1151,14 @@ class StateReader:
             state = State.WORKING       # what it asked is dismissed, and its agents work on
         # What it asked counts only while it's still waiting on me for it.
         ask = self.asks.get(name) if state is State.WAITING and not limited else None
-        # A background job is wherever its terminal is.
-        pid = self.fronts[name].pid if name in self.fronts else entry.pid
+        if gone:
+            pid, tmux = 0, None
+        else:
+            # A background job is wherever its terminal is.
+            pid = self.fronts[name].pid if name in self.fronts else entry.pid
+            tmux = self.locator.location(name, pid)
         return Session(id=name, state=state, label=entry.label, pid=pid,
-                       title=title, path=path,
-                       tmux=self.locator.location(name, pid),
+                       title=title, path=path, tmux=tmux,
                        agents=self.watcher.activity(name, self.names.transcript(name)),
                        limited=limited, ask=ask, context=self.contexts.get(name))
 

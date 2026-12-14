@@ -13,7 +13,7 @@ ctally setup --codex --tmux
 The name comes from the *tally light*, the lamp on a broadcast camera that shows it's live, and from tallying
 up your sessions.
 
-![CTally with one session, three sessions, a list of six with each one's context window, a question waiting to be answered, subagents at work and the usage limits, and the list folded](https://raw.githubusercontent.com/JinyuJinyuJinyu/ctally/main/docs/overview.png)
+![CTally with one session, three sessions, a list of six with each one's context window, a question waiting to be answered, subagents at work, its search field and the usage limits, and the list folded](https://raw.githubusercontent.com/JinyuJinyuJinyu/ctally/main/docs/overview.png)
 
 Every session gets a hexagon whose glyph and color say what it's doing:
 
@@ -30,11 +30,14 @@ red at 90%, so you see a session nearing compaction before it gets there. [More 
 
 ## Features
 
-- **Floats above everything** without ever taking keyboard focus; on macOS on every Space and beside
-  full-screen apps too.
+- **Floats above everything** without taking keyboard focus, except while you type in its search field; on
+  macOS on every Space and beside full-screen apps too.
 - **One to three sessions show as big badges**; four or more become a compact list with each session's
   name and directory. Past 16 rows (or the screen's height) it scrolls, with a scroll bar that marks the
   sessions waiting on you. Session names come from `/rename`, or else the title Claude gave the session.
+- **Search the list**: as you type in the field beside the rows, it narrows them to the sessions with every
+  word in their name, folder or tmux pane (`api`, `~/code/web`, `cb-d`), while the count bar still counts them
+  all. Return opens the nearest match, or the one you pick with ↑ and ↓.
 - **Sees subagents and workflows**: while a session's agents run, its row says how many and what they're up
   to (`4 agents · Verify`), with a progress bar for a workflow, and its badge carries the count.
   [More below.](#subagents-and-workflows)
@@ -59,8 +62,8 @@ red at 90%, so you see a session nearing compaction before it gets there. [More 
   with no timers but the snapshots', if they're on.
 - **Settings window** with an on/off switch, an opacity slider (80% by default), switches for the usage
   limits, asking Anthropic for them, and the snapshots, and how often snapshots are taken and how long they're
-  kept.
-- **Snapshots for after a restart**: every two minutes (or as often as you like), your tmux sessions and the
+  kept. **Close Window** puts it away; **Quit CTally** stops CTally, and says how to start it again.
+- **Snapshots for after a restart**: every half hour (or as far apart as eight hours), your tmux sessions and the
   Claude Code sessions in them, and a **Restore Sessions** item in the menus to bring them back.
   [More below.](#snapshots-for-after-a-restart)
 - **Silent**: no sounds, no notifications, no Dock icon.
@@ -158,6 +161,10 @@ say), and usage credits if you've switched them on.
   (**Exact usage** in Settings), or while it can't get through, and a model's week stays as `/usage` last had
   it. Once that's more than an hour behind the rest, its line is dimmed and says so (`13 h ago`, or
   `as of 9:33 am` in the menu and `ctally usage`).
+- **Weeks reset early** (by Anthropic, say) show at once. The week follows with the next reply, and that
+  reply, with less of the week used than CTally last heard, or the week ending later, before it was due to
+  end, has it ask Anthropic for each model's week at once rather than in five minutes. Until the answer, a
+  model's week from before the reset is dimmed and says `before reset`.
 - **Hitting a limit** shows it at 100% at once, and the sessions it stopped as **limit**. A prompt you send
   before it resets doesn't make them look busy, because it can't get through. A limit reset early starts a new
   window, and the meter follows it from the next reply.
@@ -180,8 +187,8 @@ Where the numbers come from: Claude Code passes the session and week limits to i
 reply, so `ctally setup` adds a status line that hands them to CTally and shows nothing itself (a status
 line you already had keeps showing; CTally's runs it). Everything else comes from asking Anthropic, as
 `/usage` does: the app asks every five minutes, while its limits are on screen and Claude Code has replied
-since the last answer (or that answer is an hour old), and `ctally usage` asks when what CTally has is five
-minutes old. The copy of the `/usage` numbers Claude Code keeps in `~/.claude.json` counts too, when it's the
+since the last answer (or that answer is an hour old), and at once when a reply shows the weeks were reset;
+`ctally usage` asks when what CTally has is five minutes old, or a reset has come since. The copy of the `/usage` numbers Claude Code keeps in `~/.claude.json` counts too, when it's the
 newer. Limits apply to Pro, Max and Team plans; with an API key there are none to show.
 
 Claude Code doesn't say which account a session's numbers are for, and a session keeps handing over the
@@ -273,7 +280,7 @@ $ ctally jump          # inside tmux: go to the session that needs you
 
 ### Snapshots, for after a restart
 
-Switch on **Snapshot Sessions** in CTally's menus (or **Snapshots** in its settings) and every two minutes
+Switch on **Snapshot Sessions** in CTally's menus (or **Snapshots** in its settings) and every half hour
 (or as often as you set) it notes your tmux sessions: their windows and layouts, each pane's folder, and the
 Claude Code session in it with the options it was started with, or the background job it shows. After a
 restart, the menus offer
@@ -282,16 +289,27 @@ were, and resumes each Claude Code session in its pane (`claude --resume <id>`),
 background job again (`claude attach <job>`). Their rows turn up in CTally as they start.
 
 - **Only what's missing** is restored: a tmux session of the same name that's running is left alone, and a
-  Claude Code session already running elsewhere is typed into its pane but not started.
-- **A folder that isn't there yet**, on a disk still being mounted, is waited for for up to five minutes; a
-  tmux session whose folders never come is left out.
+  Claude Code session already running elsewhere is typed into its pane but not started. A tmux session that
+  can't be made is left out, and the rest are restored.
+- **The options it was started with** come back with a session (`--dangerously-skip-permissions`,
+  `--model`, a system prompt), not the ones that pick a session, nor a prompt, which would be sent again. An
+  option CTally doesn't know, followed by something that could be its value or a prompt, is left out.
+- **Never Claude Code in the wrong folder.** A session whose folder isn't there yet, on a disk still being
+  mounted, is waited for for up to five minutes, by its own tmux session only: the others are restored at
+  once. If the folder never comes, or has been deleted, the tmux session is made all the same, with
+  `cd <folder> && claude --resume <id>` typed into that pane and not started: press Return once the folder is
+  back. A plain shell whose folder is gone opens in the nearest one above it.
+- **Not yet, or gone?** A folder may yet come when it's on one of the computer's own disks that isn't
+  mounted (as `/etc/fstab` lists them), or under where disks are put (`/Volumes`, `/media`, `/run/media`,
+  `/mnt`) with no disk mounted on the way down to it. Otherwise it's taken as deleted, and isn't waited for.
+  Only what's mounted is asked: no folder of yours is looked into for this.
 - **The snapshot it restores** is the newest from before the computer started (the ones taken while it came
   up are of nothing much) with a tmux session that isn't running now. Once you've restored, it's the newest.
 - **Kept for three days** (or as many as you set), and a snapshot the same as the last isn't saved again. The
   newest from before the last restart stays however old it is, so a week switched off doesn't lose it.
-- **How often, and for how long**: in CTally's settings, under Snapshots, **Every** takes one every 1 to 60
-  minutes (2 by default) and **Keep for** keeps them 1 to 30 days (3 by default). A new time between them
-  counts from now; with fewer days to keep, the older snapshots go when the next one is saved. `ctally
+- **How often, and for how long**: in CTally's settings, under Snapshots, **Every** takes one every half
+  hour to 8 hours (half an hour by default; type `90`, `2 h` or `1 h 30 min`, or step by the half hour) and
+  **Keep for** keeps them 1 to 30 days (3 by default). A new time between them counts from now; with fewer days to keep, the older snapshots go when the next one is saved. `ctally
   snapshot save` keeps them as long as the settings say, too.
 - **They're ccsnap's snapshots**, in the same place and form (`~/.local/state/ccsnap/snapshots`, on macOS
   `~/.ccsnap/snapshots`), so if you used ccsnap, its snapshots are there to restore. Switching CTally's on
@@ -324,13 +342,15 @@ ctally setup            # or: ctally setup --tmux
 ```
 
 pipx puts CTally in an environment of its own, with Qt (PySide6, about 100–400 MB depending on the platform),
-and the `ctally` command in `~/.local/bin`. Then `ctally setup` does four things:
+and the `ctally` command in `~/.local/bin`. Then `ctally setup` does these things:
 
 1. Copies the hook and status line scripts to `~/.claude/hooks/` (`ctally.sh`, `ctally-statusline.sh`).
 2. Adds the hooks and the status line to `~/.claude/settings.json`. It merges with your existing settings and
    backs the file up first. A status line you already had is kept, and still shows.
 3. Starts CTally at login: a LaunchAgent on macOS, an autostart entry (`~/.config/autostart`) on Linux.
-4. Starts CTally now.
+4. On Linux, puts CTally among your applications (`~/.local/share/applications/ctally.desktop`), to start it
+   again after a Quit.
+5. Starts CTally now.
 
 Restart any Claude Code sessions that were already running so they pick up the hooks.
 
@@ -430,6 +450,7 @@ ctally setup --tmux
 |---|---|
 | Move it | Drag it anywhere. It remembers the spot and grows left from there, and away from the nearer screen edge: up from the bottom half of the screen, down from the top half, where the list unfolds downward. |
 | Go to a session | Click its row (or its badge). |
+| Find a session among many | Click the search field in the list and type part of its name, folder or tmux pane. ↑ and ↓ pick a match, Return opens it, Esc clears the search. Clicking elsewhere leaves the list narrowed; its ✕ clears it. |
 | See what a session's agents are doing | Click the line about its agents; again to fold it. |
 | Answer a session waiting on you | Click the amber line saying what it asks, or right-click the session, and pick a choice. In tmux. |
 | Jump to the session that needs you | In tmux, press prefix + J (set up by `ctally setup --tmux`). Again for the next one. |
@@ -439,7 +460,9 @@ ctally setup --tmux
 | See your usage limits | Hover over them. Hide them with right-click → Hide Usage Limits, or in Settings. |
 | Take snapshots for after a restart | Right-click → Snapshot Sessions (or the menu bar's), or Snapshots in Settings, where **Every** and **Keep for** set how often and for how long. |
 | Bring your sessions back after a restart | Right-click → Restore Sessions, or `ctally snapshot restore`. |
-| Start or stop it | `ctally run` starts it; Quit in its menu stops it. |
+| Put the settings window away | **Close Window**, Esc, or the window's own close button. CTally keeps running. |
+| Stop it | **Quit CTally**, in its settings or its menus. |
+| Start it again | On Ubuntu, open **CTally** from your applications (press Super and type its name). Anywhere, run `ctally run` in a terminal. It also starts when you log in. |
 | Name a session | Run `/rename my-name` in Claude Code. CTally picks the name up within seconds. |
 
 **The first time you click a session** on macOS, macOS asks whether CTally (shown as Python, which runs it) may
@@ -507,7 +530,10 @@ Two pieces, connected by a folder:
    aren't re-read. Sessions whose process has exited drop off the display. The exception is when nothing else
    is running: a finished one stays so you can still see it. Leftover files are cleaned up after a day. The
    usage limits it checks every two seconds, the same way, and asks Anthropic for them, on a thread of its
-   own, once they're five minutes old and Claude Code has replied since. The answer goes in
+   own, once they're five minutes old and Claude Code has replied since. A reply with less of the week used
+   than the last answer said (five points less, so a reply a moment behind doesn't count), or the week ending
+   later, before it was due to end, can only follow a reset: then it asks at once, half a minute after its
+   last ask at the soonest, and early like that once in five minutes. The answer goes in
    `~/.claude/ctally.d/.fetched/<account id>`, the way `~/.claude.json` keeps its copy, and the newer of the
    two counts.
 
@@ -600,8 +626,8 @@ pipx uninstall ctally
 ```
 
 The first removes the hooks and status line in `~/.claude/settings.json` (putting back a status line you had)
-and the block in your tmux config, both after a backup, then the scripts, starting at login, the state files
-and the preferences. Your other Claude Code and
+and the block in your tmux config, both after a backup, then the scripts, starting at login, its place among
+the applications, the state files and the preferences. Your other Claude Code and
 tmux settings are left as they are. The second removes the command and its Qt.
 
 ## Troubleshooting
@@ -616,7 +642,7 @@ tmux settings are left as they are. The second removes the command and its Qt.
 - **prefix + J says "nothing needs you".** That means no session is waiting or done; `ctally list` shows what
   CTally sees. A session started outside tmux can't be jumped to.
 - **CTally is gone.** Use the hexagon icon in the menu bar → Show CTally. If the icon is gone too, it isn't
-  running: run `ctally run`. Its log is `~/Library/Logs/ctally.log` on macOS and
+  running (Quit CTally stops it): open CTally from your applications on Ubuntu, or run `ctally run`. Its log is `~/Library/Logs/ctally.log` on macOS and
   `~/.local/state/ctally/ctally.log` on Linux.
 - **No context gauge.** It needs CTally's status line (not with `--no-statusline`), a version of it from 0.3.3
   on (run `ctally setup` again after upgrading), and a reply in that session since: since it was reopened,

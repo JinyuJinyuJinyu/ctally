@@ -20,7 +20,7 @@
                                 waited on you, prompts, turns finished, sessions, limits hit
   ctally snapshot save|list|restore [N] [--dry-run]
                                 snapshots of tmux and its Claude Code sessions, to bring back after
-                                a restart (the app takes one every 2 minutes, or as set, while
+                                a restart (the app takes one every half hour, or as set, while
                                 they're on): take one now, list them, or restore the one marked *
                                 (or number N)
   ctally jump [pane client socket]
@@ -88,7 +88,7 @@ def live_sessions() -> list[Live]:
         if len(fields) < 2 or not fields[1].isdigit():
             continue
         pid = int(fields[1])
-        if not system.is_alive(pid):
+        if not system.is_alive(pid, since=modified):
             continue
         state = fields[0] if fields[0] in RANK else "idle"
         if state == "limited" and not (limit and limit.holds(time.time())):
@@ -166,6 +166,7 @@ def usage(as_json: bool) -> int:
         print(json.dumps({"updated": found.fetched_at, "stale": found.is_stale(now), "limits": [
             {"title": limit.title, "percent": limit.percent, "resets_at": limit.resets_at,
              "level": ("ok", "warning", "critical")[limit.level], "as_of": limit.seen,
+             **({"before_reset": True} if current.before_reset(limit) else {}),
              **({"detail": limit.detail} if limit.detail else {})}
             for limit in current.limits]}, indent=1))
         return 0
@@ -174,7 +175,7 @@ def usage(as_json: bool) -> int:
         filled = min(10, max(0, round(limit.percent / 10)))
         bar = "█" * filled + "░" * (10 - filled)
         after = " · ".join(part for part in (limit.detail or limits.resets(limit.resets_at, now),
-                                             limits.as_of(limit.seen, now) if current.behind(limit) else "") if part)
+                                             limits.how_old(current, limit, now) if current.behind(limit) else "") if part)
         print(f"{limit.title:<{width}}  {bar} {limits.percent_text(limit):>4}  {after}".rstrip())
     described = limits.describe(found, now)
     print("\n".join(described[len(current.limits):]))
@@ -286,7 +287,7 @@ def snapshot(action: str, number: int | None, dry_run: bool) -> int:
         return 1
     if action == "list":
         picked = store.pick(tmux.sessions())
-        boot = snapshots.boot_time()
+        boot = system.boot_time()
         print("    #  saved                Claude  tmux sessions (panes)")
         for index, (path, data) in enumerate(entries[:20], 1):
             if index > 1 and data["saved_at"] < boot <= entries[index - 2][1]["saved_at"]:
