@@ -64,7 +64,8 @@ red at 90%, so you see a session nearing compaction before it gets there. [More 
   limits, asking Anthropic for them, and the snapshots, and how often snapshots are taken and how long they're
   kept. **Close Window** puts it away; **Quit CTally** stops CTally, and says how to start it again.
 - **Snapshots for after a restart**: every half hour (or as far apart as eight hours), your tmux sessions and the
-  Claude Code sessions in them, and a **Restore Sessions** item in the menus to bring them back.
+  Claude Code sessions in them, and a **Restore Sessions…** window to see what each snapshot has and choose
+  what of it to bring back.
   [More below.](#snapshots-for-after-a-restart)
 - **Silent**: no sounds, no notifications, no Dock icon.
 - **One Python package**, installed with pipx: the same Qt app on macOS and Linux, and a `ctally` command for
@@ -283,17 +284,28 @@ $ ctally jump          # inside tmux: go to the session that needs you
 Switch on **Snapshot Sessions** in CTally's menus (or **Snapshots** in its settings) and every half hour
 (or as often as you set) it notes your tmux sessions: their windows and layouts, each pane's folder, and the
 Claude Code session in it with the options it was started with, or the background job it shows. After a
-restart, the menus offer
-**Restore Sessions (Mon 10:14 pm)**: it makes the tmux sessions that aren't running, lays them out as they
-were, and resumes each Claude Code session in its pane (`claude --resume <id>`), or attaches to its
-background job again (`claude attach <job>`). Their rows turn up in CTally as they start.
+restart, **Restore Sessions…** in the menus shows what a snapshot has before anything is restored: its tmux
+sessions, and in each the Claude Code sessions in its panes, by name, with their folders, when each was last
+used, and anything that would keep one from starting (its folder gone, say). Pick another snapshot from the
+list at the top if you like; the one shown first is the one the restore was always going to bring back.
+Tick what you want and press **Restore**: it makes those tmux sessions, lays them out as they were, and
+resumes each ticked Claude Code session in its pane (`claude --resume <id>`), or attaches to its background
+job again (`claude attach <job>`). Their rows turn up in CTally as they start.
 
-- **Only what's missing** is restored: a tmux session of the same name that's running is left alone, and a
-  Claude Code session already running elsewhere is typed into its pane but not started. A tmux session that
-  can't be made is left out, and the rest are restored.
+- **Choose what comes back.** Untick a tmux session to leave it out. Untick a Claude Code session in a tmux
+  session you keep, and its pane comes back as a plain shell in its folder, the layout as it was.
+- **Only what's missing** is restored: a tmux session of the same name that's running is shown as running
+  now and left alone, and a Claude Code session already running elsewhere is typed into its pane but not
+  started. A tmux session that can't be made is left out, and the rest are restored.
 - **The options it was started with** come back with a session (`--dangerously-skip-permissions`,
-  `--model`, a system prompt), not the ones that pick a session, nor a prompt, which would be sent again. An
-  option CTally doesn't know, followed by something that could be its value or a prompt, is left out.
+  `--model`, a system prompt), each once, not the ones that pick a session, nor a prompt, which would be sent
+  again. An option CTally doesn't know, followed by something that could be its value or a prompt, is left
+  out.
+- **However long the command.** A shell that has only just started may not be ready for what's typed into
+  it, and until it is, macOS keeps no more than 1024 bytes of a line and drops the rest, the Return with it.
+  A command longer than that (a long list of allowed tools does it) is typed as a short line that runs it
+  from a file in the `commands` folder beside the snapshots (`~/.ccsnap/commands` on macOS), named for the
+  session it starts and kept as long as the snapshots are, so the shell's history can run it again.
 - **Never Claude Code in the wrong folder.** A session whose folder isn't there yet, on a disk still being
   mounted, is waited for for up to five minutes, by its own tmux session only: the others are restored at
   once. If the folder never comes, or has been deleted, the tmux session is made all the same, with
@@ -303,7 +315,7 @@ background job again (`claude attach <job>`). Their rows turn up in CTally as th
   mounted (as `/etc/fstab` lists them), or under where disks are put (`/Volumes`, `/media`, `/run/media`,
   `/mnt`) with no disk mounted on the way down to it. Otherwise it's taken as deleted, and isn't waited for.
   Only what's mounted is asked: no folder of yours is looked into for this.
-- **The snapshot it restores** is the newest from before the computer started (the ones taken while it came
+- **The snapshot shown first** is the newest from before the computer started (the ones taken while it came
   up are of nothing much) with a tmux session that isn't running now. Once you've restored, it's the newest.
 - **Kept for three days** (or as many as you set), and a snapshot the same as the last isn't saved again. The
   newest from before the last restart stays however old it is, so a week switched off doesn't lose it.
@@ -320,8 +332,10 @@ From the shell:
 
 ```console
 $ ctally snapshot list            # newest first; * marks the one restore picks
+$ ctally snapshot show [N]        # what's in it: each tmux session, and each pane's Claude Code session
 $ ctally snapshot restore --dry-run
 $ ctally snapshot restore [N]     # that one, or number N from the list
+$ ctally snapshot restore --only api,web:0.1   # just api, and web with only its Claude Code session in 0.1
 $ ctally snapshot save            # one now
 ```
 
@@ -461,7 +475,7 @@ ctally setup --tmux
 | Change opacity | Menu bar → Settings…, or right-click → Settings… |
 | See your usage limits | Hover over them. Hide them with right-click → Hide Usage Limits, or in Settings. |
 | Take snapshots for after a restart | Right-click → Snapshot Sessions (or the menu bar's), or Snapshots in Settings, where **Every** and **Keep for** set how often and for how long. |
-| Bring your sessions back after a restart | Right-click → Restore Sessions, or `ctally snapshot restore`. |
+| Bring your sessions back after a restart | Right-click → Restore Sessions…, tick what to bring back, Restore. Or `ctally snapshot show`, then `ctally snapshot restore [--only …]`. |
 | Put the settings window away | **Close Window**, Esc, or the window's own close button. CTally keeps running. |
 | Stop it | **Quit CTally**, in its settings or its menus. |
 | Start it again | On Ubuntu, open **CTally** from your applications (press Super and type its name). Anywhere, run `ctally run` in a terminal. It also starts when you log in. |

@@ -18,6 +18,13 @@ plain shell whose folder is gone opens in the nearest one above it. Until someth
 has been restored since the computer started, the snapshot to restore is the newest from
 before then: the snapshots taken while it came up are of nothing much.
 
+What's brought back can be chosen first, snapshot by snapshot, as outline() tells it: some of
+its tmux sessions, and in each of them some of its Claude Code sessions, the panes of the rest
+opening as plain shells in their folders. Each command is typed into a new shell that may
+not be ready for it yet, and until it is, the terminal takes a line of no more than 1024 bytes
+(on macOS), dropping the rest and the Return: a longer one is typed as a line that reads it
+from a file (see typable()). Options given more than once are given once.
+
 The snapshots are ccsnap's, in the same place and the same form, so either reads the other's:
 ~/.local/state/ccsnap/snapshots (~/.ccsnap/snapshots on macOS), or $CCSNAP_HOME/snapshots.
 Switching CTally's on switches off ccsnap's own timer, which would only do the same again.
@@ -31,11 +38,12 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, NamedTuple
+from typing import Callable, Collection, Dict, NamedTuple, Optional
 
 from . import system
 
@@ -179,6 +187,7 @@ VALUE = {"--model", "--permission-mode", "--effort", "--agent", "--settings", "-
 VARIADIC = {"--add-dir", "--mcp-config", "--allowedTools", "--allowed-tools", "--disallowedTools",
             "--disallowed-tools", "--betas", "--tools", "--file", "--channels",
             "--dangerously-load-development-channels"}
+SAME = {"--allowedTools": "--allowed-tools", "--disallowedTools": "--disallowed-tools"}    # two spellings of one
 OPTIONAL = {"-r", "--resume", "-d", "--debug", "--remote-control", "-w", "--worktree",
             "--from-pr", "--teleport", "--cloud", "--prompt-suggestions"}
 FLAGS = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--ax-screen-reader",
@@ -193,8 +202,13 @@ FLAGS = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions
 def options(arguments: list[str]) -> list[str]:
     """The options a session was started with that it should be resumed with too
     (--dangerously-skip-permissions, --model X): not those that pick a session, nor a prompt,
-    which would be sent again."""
+    which would be sent again. Each only once: a session started again and again can be
+    given the same list of tools each time, one after another, and they add up to more than
+    a line can take (see LINE)."""
     out, i = [], 0
+    given: dict[str, set[str]] = {}         # what each option that takes several has had
+    last: dict[str, str] = {}               # what each that takes one was given last
+    alone: set[str] = set()                 # and those kept without a value
     while i < len(arguments):
         argument = arguments[i]
         if argument == "--":
@@ -222,6 +236,21 @@ def options(arguments: list[str]) -> list[str]:
                 # be sent again. So neither is kept.
                 values, keep = [after], False
         i += 1 + len(values)
+        key = SAME.get(name, name)
+        if keep and name in VARIADIC and values and argument == name:
+            # Claude Code adds up what it's given each time, so those it has had are left out.
+            seen = given.setdefault(key, set())
+            values = [v for v in dict.fromkeys(values) if v not in seen]
+            seen.update(values)
+            keep = bool(values)
+        elif keep and name in VALUE and (values or argument != name):
+            # The last one given counts, so one the same as the last before it changes nothing.
+            value = values[0] if values else argument.split("=", 1)[1]
+            keep = last.get(key) != value
+            last[key] = value
+        elif keep and not values:
+            keep = argument not in alone    # a switch given again isn't kept again
+            alone.add(argument)
         if keep:
             out += [argument] + values
     return out
@@ -236,6 +265,18 @@ class Places(NamedTuple):
 
     def has_transcript(self, sid: str | None) -> bool:
         return bool(sid) and any(self.projects.glob(f"*/{sid}.jsonl"))
+
+    def last_written(self, sid: str | None) -> float | None:
+        """When a session's transcript was last written to: when it was last used."""
+        if not sid:
+            return None
+        times = []
+        for path in self.projects.glob(f"*/{sid}.jsonl"):
+            try:
+                times.append(path.stat().st_mtime)
+            except OSError:
+                pass
+        return max(times, default=None)
 
     def job(self, job: str) -> dict:
         try:
@@ -357,6 +398,7 @@ class Snapshots:
         self.keep_for = keep_for            # seconds
         self.dir = self.home / "snapshots"
         self.marker = self.home / "restored-boot"
+        self.commands = self.home / "commands"     # those too long to type, read from here (see typable())
         self._loaded: dict[str, tuple[float, dict | None]] = {}
 
     def load(self, path: Path) -> dict | None:
@@ -427,6 +469,20 @@ class Snapshots:
                 self._loaded.pop(path.name, None)
         return gone
 
+    def clear_commands(self, now: float | None = None) -> None:
+        """Deletes the commands typed from a file that are older than snapshots are kept."""
+        now = time.time() if now is None else now
+        try:
+            paths = list(self.commands.glob("*.sh"))
+        except OSError:
+            return
+        for path in paths:
+            try:
+                if path.stat().st_mtime < now - self.keep_for:
+                    path.unlink()
+            except OSError:
+                pass
+
     def restored_this_boot(self) -> bool:
         try:
             return same_boot(self.marker.read_text().strip(), boot_id())
@@ -476,7 +532,7 @@ def _launch(pane: dict, places: Places, claude: str) -> tuple[str | None, str, b
         note = f"{note} (nothing said yet: a new session)".strip()
         if c.get("name") and c.get("name_source") == "user":
             parts += ["-n", shlex.quote(c["name"])]     # a resumed one has its name in its transcript
-    parts += [shlex.quote(x) for x in c.get("args", [])]
+    parts += [shlex.quote(x) for x in options(c.get("args", []))]     # each once, as it's kept now
     return " ".join(parts), note, True
 
 
@@ -578,6 +634,107 @@ def _plan(pane: dict, places: Places, claude: str, live: frozenset | set = froze
     return _Pane(folder, command, True, note, "", wanted if needs else None, command)
 
 
+def _foreseen(plan: _Pane) -> tuple[str | None, str]:
+    """What a restore will type into a pane, and why it isn't plain, as a dry run tells it.
+    One whose folder may yet come is waited for, and started as ever if it does."""
+    if plan.needs and not plan.start and _awaited(plan.needs):
+        what = "disk on" if os.path.isdir(plan.needs) else "folder"
+        return plan.plain, f"(no {what} {plan.needs} yet: waited for)"
+    return plan.command, plan.why
+
+
+class Outline(NamedTuple):
+    """A pane of a snapshot, as told before it's restored, to choose from."""
+    address: str            # "0.1": its window and pane
+    claude: bool            # whether a Claude Code session (or a look at a background job) starts there
+    title: str              # its name, "background job cb7", or "" for a plain shell
+    folder: str             # where it was
+    last: float | None      # when its session was last used
+    note: str               # anything a restore does that isn't plain: "(no folder ...: not started)"
+    command: str | None     # what's typed into it
+    brief: str              # the note in a few words: "folder gone: typed, not started"
+
+
+def outline(s: dict, places: Places = Places(), live: frozenset | set = frozenset(),
+            claude: str = "claude") -> list[Outline]:
+    """A tmux session of a snapshot, pane by pane. Live: the Claude Code sessions running now."""
+    found = []
+    for w in s["windows"]:
+        for p in w["panes"]:
+            plan = _plan(p, places, claude, live)
+            command, note = _foreseen(plan)
+            c = p.get("claude") or {}
+            found.append(Outline(f"{w['index']}.{p['index']}", "claude" in p, plan.note, c.get("cwd") or p["cwd"],
+                                 places.last_written(c.get("job_session_id") or c.get("session_id")), note, command,
+                                 _brief(plan)))
+    return found
+
+
+def _brief(plan: _Pane) -> str:
+    """Why a pane won't come back plainly, in a few words, as _plan() has it."""
+    if plan.command is None:
+        return "folder gone: opens above it" if plan.why else ""
+    if plan.start:
+        return ""
+    if plan.needs and _awaited(plan.needs):
+        return "waits for its disk" if os.path.isdir(plan.needs) else "waits for its folder"
+    if plan.needs and not os.path.isdir(plan.needs):
+        return "folder gone: typed, not started"
+    if plan.needs and _disk_not_on(plan.needs):
+        return "no disk there: typed, not started"
+    return "running elsewhere: typed, not started"
+
+
+def running_now(places: Places = Places()) -> set[str]:
+    """The Claude Code sessions running now, by id."""
+    return {record.get("sessionId") for record in _running(places.registry).values()}
+
+
+# What to bring back of a snapshot: the tmux sessions, by name, each with the panes ("0.1")
+# where its Claude Code sessions start, or None for all of them.
+Choice = Dict[str, Optional[Collection[str]]]
+
+
+def chosen(s: dict, panes: Collection[str] | None) -> dict:
+    """A tmux session of a snapshot with only the chosen Claude Code sessions in it: the panes
+    of the rest are plain shells, in their folders."""
+    if panes is None:
+        return s
+    windows = []
+    for w in s["windows"]:
+        kept = []
+        for p in w["panes"]:
+            if "claude" in p and f"{w['index']}.{p['index']}" not in panes:
+                p = {**{k: v for k, v in p.items() if k != "claude"}, "cwd": p["claude"].get("cwd") or p["cwd"]}
+            kept.append(p)
+        windows.append({**w, "panes": kept})
+    return {**s, "windows": windows}
+
+
+# What a shell can be typed before it's ready: until it is, the terminal holds a line of at
+# most 1024 bytes on macOS (4096 on Linux), and drops the rest, and the Return with it. A
+# restored shell isn't always ready in time, so a longer command is typed as one that reads
+# it from a file.
+LINE = 1000
+
+
+def typable(command: str, folder: Path, name: str = "") -> str:
+    """A command short enough to type, as is or read from a file in a folder, named for what
+    it starts, so a line typed and not run yet says what it is. The file stays, so the line in
+    the shell's history runs it again; restoring clears out old ones."""
+    if len(command.encode()) <= LINE:
+        return command
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.")[:40]
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        fd, path = tempfile.mkstemp(prefix=f"{slug}-" if slug else "", suffix=".sh", dir=folder)
+        with os.fdopen(fd, "w") as f:
+            f.write(command + "\n")
+    except OSError:
+        return command                      # as before: it may yet be ready for it
+    return f". {shlex.quote(path)}"
+
+
 class Restored(NamedTuple):
     made: list[str]                 # the tmux sessions made
     started: list[str]              # the Claude Code sessions started: "cb:0.1  cb5"
@@ -586,32 +743,32 @@ class Restored(NamedTuple):
 
 def restore(store: Snapshots, tmux: Tmux, path: Path | None = None, places: Places = Places(),
             wait: float = WAIT, claude: str = "claude", settle: float = 1.0, stagger: float = 0.4,
-            say: Callable[[str], None] = lambda _: None, dry_run: bool = False) -> Restored:
+            say: Callable[[str], None] = lambda _: None, dry_run: bool = False,
+            only: Choice | None = None) -> Restored:
     """Makes the snapshot's tmux sessions that aren't running now, and starts Claude Code in
-    their panes. The snapshot is pick()'s unless given."""
+    their panes. The snapshot is pick()'s unless given, and with a choice, only what's chosen
+    of it is brought back."""
     running = tmux.sessions()
     path = path or store.pick(running)
     snapshot = store.load(path) if path else None
     if snapshot is None:
         return Restored([], [], ["no snapshot to restore"])
     say(f"snapshot {path.name}, saved {datetime.fromtimestamp(snapshot['saved_at']):%Y-%m-%d %H:%M:%S}")
-    skipped = [f"{s['name']}: a tmux session of that name is running" for s in snapshot["sessions"]
-               if s["name"] in running]
-    todo = [s for s in snapshot["sessions"] if s["name"] not in running]
+    wanted = [s for s in snapshot["sessions"] if only is None or s["name"] in only]
+    skipped = [f"{s['name']}: a tmux session of that name is running" for s in wanted if s["name"] in running]
+    todo = [s if only is None else chosen(s, only[s["name"]]) for s in wanted if s["name"] not in running]
 
     if dry_run:
+        live = running_now(places)
         for s in todo:
             for w in s["windows"]:
                 for p in w["panes"]:
-                    plan = _plan(p, places, claude)
-                    shown, why = plan.command, plan.why
-                    if plan.needs and not plan.start and _awaited(plan.needs):
-                        # One waited for is started as ever if it comes.
-                        what = "disk on" if os.path.isdir(plan.needs) else "folder"
-                        shown, why = plan.plain, f"(no {what} {plan.needs} yet: waited for)"
+                    plan = _plan(p, places, claude, live)
+                    shown, why = _foreseen(plan)
                     say("  ".join(part for part in (f"{s['name']}:{w['index']}.{p['index']}", shown or "shell",
                                                     plan.note, why) if part))
         return Restored([s["name"] for s in todo], [], skipped)
+    store.clear_commands()
 
     # The folders each tmux session's Claude Code sessions can't start without, worked out once.
     needed: dict[str, set[str]] = {}
@@ -637,8 +794,8 @@ def restore(store: Snapshots, tmux: Tmux, path: Path | None = None, places: Plac
             sessions = [s for s in sessions if s["name"] not in now]
         if not sessions:
             return
-        live = {record.get("sessionId") for record in _running(places.registry).values()}
-        launches = []       # (pane id, command, whether to press Enter, label)
+        live = running_now(places)
+        launches = []       # (pane id, command, whether to press Enter, label, its name for a file)
         for s in sessions:
             try:
                 launches += _make(tmux, s, places, claude, live, say)
@@ -649,9 +806,10 @@ def restore(store: Snapshots, tmux: Tmux, path: Path | None = None, places: Plac
             say(f"made {s['name']}: {len(s['windows'])} window(s), {sum(len(w['panes']) for w in s['windows'])} pane(s)")
         if launches:
             time.sleep(settle)          # the new shells start before anything is typed into them
-            for pane, command, enter, label in launches:
+            for pane, command, enter, label, name in launches:
                 # A pane closed since is no reason not to start the rest.
-                if tmux("send-keys", "-t", pane, "-l", command, check=False).returncode != 0:
+                if tmux("send-keys", "-t", pane, "-l", typable(command, store.commands, name),
+                        check=False).returncode != 0:
                     say(f"couldn't type into {label}")
                     continue
                 if enter:
@@ -694,7 +852,7 @@ def restore(store: Snapshots, tmux: Tmux, path: Path | None = None, places: Plac
 
 
 def _make(tmux: Tmux, s: dict, places: Places, claude: str, live: set,
-          say: Callable[[str], None] = lambda _: None) -> list[tuple[str, str, bool, str]]:
+          say: Callable[[str], None] = lambda _: None) -> list[tuple[str, str, bool, str, str]]:
     """Makes one tmux session as a snapshot has it, and returns what to type into its panes.
     One that can't be finished isn't left half-made, so a later restore can make it whole."""
     windows = [w for w in s["windows"] if w["panes"]]       # one caught as it closed has none
@@ -732,7 +890,8 @@ def _make(tmux: Tmux, s: dict, places: Places, claude: str, live: set,
                     tmux("select-pane", "-t", pane, check=False)
                 label = f"{s['name']}:{w['index']}.{p['index']}  {plan.label}".rstrip()
                 if plan.command:
-                    launches.append((pane, plan.command, plan.start, label))
+                    launches.append((pane, plan.command, plan.start, label,
+                                     f"{s['name']}-{w['index']}.{p['index']}-{plan.note}"))
                 elif plan.label:
                     notes.append(label)
             if w.get("active"):
@@ -795,27 +954,17 @@ class Keeper:
                 self.log(f"switched off {stopped}: CTally takes the snapshots now")
         self.pool.submit(stop)
 
-    def restorable(self) -> tuple[Path, float] | None:
-        """The snapshot a restore would bring back, and when it was saved, if it has a tmux
-        session that isn't running now."""
-        if self.restoring or not self.store.entries():
-            return None                 # and with none, tmux isn't even asked
-        # The menu waits on this, so not for long.
-        running = self.tmux.sessions(timeout=3)
-        path = self.store.pick(running)
-        data = self.store.load(path) if path else None
-        if data is None or all(s["name"] in running for s in data["sessions"]):
-            return None
-        return path, data["saved_at"]
+    def restore_soon(self, path: Path | None = None, only: Choice | None = None) -> bool:
+        """Starts a restore, unless one is under way. Says whether it did."""
+        if self.restoring:
+            return False
+        self.restoring = True
+        self.pool.submit(self._restore, path, only)
+        return True
 
-    def restore_soon(self, path: Path | None = None) -> None:
-        if not self.restoring:
-            self.restoring = True
-            self.pool.submit(self._restore, path)
-
-    def _restore(self, path: Path | None) -> None:
+    def _restore(self, path: Path | None, only: Choice | None = None) -> None:
         try:
-            done = restore(self.store, self.tmux, path, self.places, say=self.log)
+            done = restore(self.store, self.tmux, path, self.places, say=self.log, only=only)
             for why in done.skipped:
                 self.log(f"left out {why}")
         except Exception as error:

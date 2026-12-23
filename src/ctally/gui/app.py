@@ -10,8 +10,8 @@ minutes, unless that's switched off: see fetch.py.
 
 Snapshots of tmux and its Claude Code sessions, every half hour or as set, are switched on and
 off from the same menus and the settings window, which also sets how often they're taken and
-how many days they're kept; the menus offer to restore one when it has a tmux session that
-isn't running, as after a restart. See snapshots.py.
+how many days they're kept. The menus' Restore Sessions… opens a window that shows what each
+snapshot has, to choose what of it to bring back: see restore.py and snapshots.py.
 
 A session waiting on me can be answered from a menu of the choices its tmux pane shows: see
 answer.py.
@@ -32,6 +32,7 @@ from .. import answer, fetch, focus, prefs, snapshots, system
 from ..sessions import State, StateReader
 from ..usage import UsageReader, describe
 from . import mac
+from .restore import RestoreWindow
 from .settings import OPACITY_RANGE, SettingsWindow, app_icon, hexagon
 from .view import TallyView
 
@@ -146,6 +147,7 @@ class Controller:
         self._ask_for_usage()
         self.sessions: list = []
         self.settings: SettingsWindow | None = None
+        self.restore_window: RestoreWindow | None = None
 
         self.view = TallyView()
         flags = Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
@@ -295,9 +297,32 @@ class Controller:
         self.refresh_controls()
 
     def restore_sessions(self) -> None:
-        """Brings back the tmux sessions the snapshot has and aren't running: their rows turn
-        up as each Claude Code session starts."""
-        self.keeper.restore_soon()
+        """Shows what the snapshots have, to choose what to bring back: the tmux sessions, and
+        the Claude Code sessions in them. Their rows turn up as each starts."""
+        if self.restore_window is None:
+            window = RestoreWindow(self.keeper.store, self.keeper.tmux, self.keeper.places)
+            window.restore_requested.connect(self._restore_chosen)
+            window.closed.connect(lambda: self._window_closed(self.restore_window))
+            window.winId()
+            if system.MAC:
+                mac.follow_active_space(window)
+            self.restore_window = window
+        window = self.restore_window
+        if not window.isVisible():          # open already, it's as I left it, ticks and all
+            window.refresh()
+            area = self._screen_under_pointer().availableGeometry()
+            window.move(area.center() - window.rect().center())
+        if system.MAC:
+            mac.activate()
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def _restore_chosen(self, path, choice) -> None:
+        if not self.keeper.restore_soon(path, choice):
+            self.restore_window.busy()      # one at a time
+            return
+        self.restore_window.close()
 
     def set_opacity(self, value: float) -> None:
         self.prefs["opacity"] = round(min(max(float(value), OPACITY_RANGE[0]), OPACITY_RANGE[1]), 2)
@@ -387,7 +412,7 @@ class Controller:
             window.snapshot_minutes_changed.connect(self.set_snapshot_minutes)
             window.snapshot_days_changed.connect(self.set_snapshot_days)
             window.quit_requested.connect(self.app.quit)
-            window.closed.connect(self._settings_closed)
+            window.closed.connect(lambda: self._window_closed(self.settings))
             window.winId()                  # a native window to set the Space behaviour on
             if system.MAC:
                 mac.follow_active_space(window)
@@ -406,8 +431,11 @@ class Controller:
         self.settings.raise_()
         self.settings.activateWindow()
 
-    def _settings_closed(self) -> None:
-        if system.MAC:
+    def _window_closed(self, closing) -> None:
+        """The keyboard back to whatever I was in, once none of CTally's windows is open. The
+        one closing is still shown as it says so."""
+        others = (window for window in (self.settings, self.restore_window) if window is not closing)
+        if system.MAC and not any(window is not None and window.isVisible() for window in others):
             mac.hide_app()
 
     # MARK: Menus
@@ -429,7 +457,7 @@ class Controller:
         self.snapshot_action = self.tray_menu.addAction(SNAPSHOTS)
         self.snapshot_action.setCheckable(True)
         self.snapshot_action.triggered.connect(lambda: self.set_keep_snapshots(not self.keep_snapshots))
-        self.restore_action = self.tray_menu.addAction("Restore Sessions")
+        self.restore_action = self.tray_menu.addAction("Restore Sessions…")
         self.restore_action.triggered.connect(self.restore_sessions)
         self._offer_restore(self.restore_action)
         self.tray_menu.addAction("Settings…").triggered.connect(self.show_settings)
@@ -460,23 +488,21 @@ class Controller:
         self.tray_menu.insertActions(first, self.usage_actions)
 
     def _offer_restore(self, action: QAction) -> None:
-        """Shown when there's a snapshot to bring back, saying when it was saved, and while one
-        is being brought back, greyed."""
+        """Shown while there are snapshots, and greyed while one is being brought back."""
         if self.keeper.restoring:
             action.setText("Restoring Sessions…")
             action.setEnabled(False)
             action.setVisible(True)
             return
         try:
-            found = self.keeper.restorable()
+            found = bool(self.keeper.store.entries())
         except Exception:
-            found = None
-        action.setVisible(found is not None)
-        action.setEnabled(found is not None)
-        if found is not None:
-            action.setText(f"Restore Sessions ({snapshots.saved_when(found[1], time.time())})")
-            action.setToolTip("Brings back the tmux sessions from that snapshot that aren't running, "
-                              "and starts Claude Code in their panes")
+            found = False
+        action.setVisible(found)
+        action.setEnabled(found)
+        action.setText("Restore Sessions…")
+        action.setToolTip("Shows what the snapshots have, to choose which tmux sessions, and which Claude Code "
+                          "sessions in them, to bring back")
 
     def _tray_activated(self, reason) -> None:
         # macOS opens the menu on a click by itself. On Linux a click the tray passes on brings up
@@ -510,7 +536,7 @@ class Controller:
         keep.setCheckable(True)
         keep.setChecked(self.keep_snapshots)
         keep.triggered.connect(lambda: self.set_keep_snapshots(not self.keep_snapshots))
-        restore = menu.addAction("Restore Sessions")
+        restore = menu.addAction("Restore Sessions…")
         restore.triggered.connect(self.restore_sessions)
         self._offer_restore(restore)
         menu.addAction("Settings…").triggered.connect(self.show_settings)

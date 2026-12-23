@@ -15,7 +15,8 @@ import pytest
 from conftest import ROOT, wait_for
 
 from ctally import snapshots, system
-from ctally.snapshots import Keeper, Places, Snapshots, Tmux, capture, launch, options, restore, stop_ccsnap
+from ctally.snapshots import (Keeper, Places, Snapshots, Tmux, capture, chosen, launch, options, outline, restore,
+                              stop_ccsnap, typable)
 
 DAY = 86400
 
@@ -103,6 +104,26 @@ def test_an_option_it_does_not_know_is_kept_only_when_it_is_clear_what_it_takes(
     assert options(["--new-flag", "fix the tests"]) == []
 
 
+def test_options_given_again_and_again_are_given_once():
+    # A session started again and again can be given the same tools each time: they add up.
+    tools = ["--allowed-tools", "mcp__a", "mcp__b"]
+    assert options(["--dangerously-skip-permissions", "--model", "opus"] + tools * 5 + ["--dangerously-skip-permissions"]) \
+        == ["--dangerously-skip-permissions", "--model", "opus", "--allowed-tools", "mcp__a", "mcp__b"]
+    # What's new in a later one is kept, and only that; what isn't the same is kept as it is.
+    assert options(["--add-dir", "a", "b", "--add-dir", "b", "c", "--add-dir", "a"]) == \
+        ["--add-dir", "a", "b", "--add-dir", "c"]
+    assert options(["--tools", "Bash", "Bash"]) == ["--tools", "Bash"]
+    assert options(["--debug", "--debug", "--effort=high", "--effort=high"]) == ["--debug", "--effort=high"]
+    # Two spellings of one option are one.
+    assert options(["--allowedTools", "A", "--allowed-tools", "A", "B"]) == ["--allowedTools", "A", "--allowed-tools", "B"]
+    # Of one that takes a single value the last counts: one the same as the last is left out,
+    # and the rest are kept, so the last is still the last.
+    assert options(["--model", "opus", "--model", "opus"]) == ["--model", "opus"]
+    assert options(["--model=opus", "--model", "opus"]) == ["--model=opus"]
+    assert options(["--model", "a", "--model", "b", "--model", "a"]) == ["--model", "a", "--model", "b", "--model", "a"]
+    assert options(["--append-system-prompt", "be brief"] * 3) == ["--append-system-prompt", "be brief"]
+
+
 def test_what_a_pane_gets_typed_into_it(places, tmp_path):
     transcript(places, "s1")
     job(places, "f2b0a87f", "s2", "cb7", "/w")
@@ -117,6 +138,70 @@ def test_what_a_pane_gets_typed_into_it(places, tmp_path):
     finished = pane("/w", {"job_id": "0ld", "job_session_id": "s1", "session_id": "old", "args": []})
     assert launch(finished, places)[0] == "claude --resume s1"
     assert launch(pane("/w"), places) == (None, "")
+    # One noted before options were kept once each is started with each once.
+    again = pane("/w", {"session_id": "s1", "cwd": "/w", "args": ["--allowed-tools", "a", "--allowed-tools", "a"]})
+    assert launch(again, places)[0] == "claude --resume s1 --allowed-tools a"
+
+
+def test_a_long_command_is_typed_as_one_that_reads_it_from_a_file(tmp_path):
+    short = "claude --resume s1 --dangerously-skip-permissions"
+    assert typable(short, tmp_path / "commands") == short and not (tmp_path / "commands").exists()
+    long = "claude --resume s1 --allowed-tools " + " ".join(f"mcp__computer-use__tool_{n}" for n in range(60))
+    assert len(long.encode()) > snapshots.LINE
+    line = typable(long, tmp_path / "my commands", "cb:0.1  my one! (nothing said yet: a new session)")
+    [path] = (tmp_path / "my commands").glob("*.sh")
+    assert line == f". '{path}'" and path.read_text() == long + "\n"
+    assert len(line.encode()) <= snapshots.LINE
+    assert path.name.startswith("cb-0.1-my-one-nothing-said-yet-a-new-") and path.suffix == ".sh"     # says what it is
+    # Bytes count, not letters: names with accents are longer than they look.
+    accents = "claude -n " + "é" * 600
+    assert typable(accents, tmp_path / "accents").startswith(". ")
+    # Where no file can be written, it's typed as it is.
+    (tmp_path / "taken").write_text("")
+    assert typable(long, tmp_path / "taken") == long
+
+
+def test_old_commands_go_as_old_snapshots_do(tmp_path):
+    store = Snapshots(tmp_path, keep_for=DAY)
+    store.commands.mkdir()
+    old, new = store.commands / "old.sh", store.commands / "new.sh"
+    old.write_text("claude\n")
+    new.write_text("claude\n")
+    os.utime(old, (time.time() - 2 * DAY,) * 2)
+    store.clear_commands()
+    assert not old.exists() and new.exists()
+    Snapshots(tmp_path / "none").clear_commands()           # none yet is no trouble
+
+
+def test_what_a_snapshot_has_pane_by_pane(places, tmp_path):
+    transcript(places, "s1")
+    os.utime(places.projects / "-work" / "s1.jsonl", (1500, 1500))
+    here, gone = str(tmp_path), str(tmp_path / "gone")
+    s = {"name": "cb", "windows": [
+        window([pane(here, {"session_id": "s1", "name": "cb1", "cwd": here, "args": []}),
+                pane(here, {"session_id": "s2", "name": "cb2", "cwd": gone, "args": []}, index=1),
+                pane(here, {"session_id": "s3", "name": "cb3", "cwd": here, "args": []}, index=2)]),
+        window([pane(gone)], index=2, name="notes")]}
+    first, second, third, shell = outline(s, places, live={"s3"})
+    assert (first.address, first.claude, first.title, first.folder, first.last, first.brief) == \
+        ("0.0", True, "cb1", here, 1500, "")
+    assert first.command == "claude --resume s1" and first.note == ""
+    assert (second.title, second.folder, second.last) == ("cb2 (nothing said yet: a new session)", gone, None)
+    assert second.brief == "folder gone: typed, not started" and second.note == f"(no folder {gone}: not started)"
+    assert third.brief == "running elsewhere: typed, not started"
+    assert (shell.address, shell.claude, shell.title, shell.brief) == ("2.0", False, "", "folder gone: opens above it")
+
+
+def test_a_tmux_session_with_some_of_its_claude_code_sessions(tmp_path):
+    s = {"name": "cb", "windows": [window([pane("/p", {"session_id": "s1", "cwd": "/w", "args": []}),
+                                           pane("/p", {"session_id": "s2", "cwd": "/w", "args": []}, index=1),
+                                           pane("/x", index=2)])]}
+    assert chosen(s, None) is s
+    kept = chosen(s, {"0.1"})
+    first, second, shell = kept["windows"][0]["panes"]
+    assert "claude" not in first and first["cwd"] == "/w"                # a plain shell, in its folder
+    assert second == s["windows"][0]["panes"][1] and shell == s["windows"][0]["panes"][2]
+    assert "claude" in s["windows"][0]["panes"][0]                       # the snapshot is as it was
 
 
 # MARK: Keeping them
@@ -519,6 +604,56 @@ def test_a_session_started_by_hand_while_a_folder_was_waited_for_is_left_alone(p
     assert done.made == ["slow"] and done.skipped == ["mine: a tmux session of that name is running"]
 
 
+def test_only_what_is_chosen_is_restored(private_tmux, places, tmp_path):
+    private_tmux.new_session("running")
+    record, fake = fake_claude(tmp_path)
+    one, two = tmp_path / "one", tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+    for sid in ("s1", "s2", "s3"):
+        transcript(places, sid)
+    store = Snapshots(tmp_path / "state")
+    store.save([
+        {"name": "running", "windows": [window([pane(str(one))])]},
+        {"name": "cb", "windows": [window([
+            pane(str(two), {"session_id": "s1", "name": "cb1", "cwd": str(one), "args": []}),
+            pane(str(two), {"session_id": "s2", "name": "cb2", "cwd": str(two), "args": []}, index=1)])]},
+        {"name": "other", "windows": [window([pane(str(two), {"session_id": "s3", "cwd": str(two), "args": []})])]},
+    ], 1000)
+    said = []
+    done = restore(store, Tmux(private_tmux.name), places=places, wait=0, claude=str(fake), settle=0.5, stagger=0,
+                   say=said.append, only={"cb": {"0.1"}, "running": None})
+    assert done.made == ["cb"] and done.started == ["cb:0.1  cb2"]
+    assert done.skipped == ["running: a tmux session of that name is running"]
+    assert sorted(private_tmux("list-sessions", "-F", "#{session_name}").split()) == ["cb", "running"]
+    # The one not chosen is a plain shell, in its session's folder.
+    assert private_tmux.pane("cb:0.0", "#{pane_current_path}") == str(one)
+    assert wait_for(lambda: record.exists() and record.read_text().splitlines() == [f"{two}: --resume s2"],
+                    timeout=10), record.read_text() if record.exists() else "nothing typed"
+    time.sleep(1)
+    assert record.read_text().splitlines() == [f"{two}: --resume s2"]
+    # Nothing chosen: nothing made, and the snapshot is still the one to bring back.
+    assert restore(store, Tmux(private_tmux.name), places=places, wait=0, only={}).made == []
+
+
+def test_a_long_command_starts_whole_however_soon_it_is_typed(private_tmux, places, tmp_path):
+    """Typed into a shell that isn't ready for it, a line is cut at 1024 bytes on macOS, and
+    the Return is lost. Read from a file, it's whole."""
+    private_tmux.new_session("running")
+    record, fake = fake_claude(tmp_path)
+    transcript(places, "s1")
+    tools = [f"mcp__computer-use__tool_{n}" for n in range(200)]      # more than Linux takes, too
+    store = Snapshots(tmp_path / "state")
+    store.save([{"name": "long", "windows": [window([pane(str(tmp_path), {
+        "session_id": "s1", "name": "cb1", "cwd": str(tmp_path), "args": ["--allowed-tools"] + tools})])]}], 1000)
+    done = restore(store, Tmux(private_tmux.name), places=places, wait=0, claude=str(fake), settle=0, stagger=0)
+    assert done.started == ["long:0.0  cb1"]
+    assert wait_for(lambda: record.exists() and record.read_text().strip(), timeout=10), "nothing started"
+    assert record.read_text().splitlines() == [f"{tmp_path}: --resume s1 --allowed-tools {' '.join(tools)}"]
+    [path] = store.commands.glob("*.sh")
+    assert path.read_text().split()[:3] == [str(fake), "--resume", "s1"] and path.name.startswith("long-0.0-cb1-")
+
+
 def test_a_dry_run_changes_nothing(private_tmux, places, tmp_path, monkeypatch):
     private_tmux.new_session("running")
     store = Snapshots(tmp_path / "state")
@@ -542,26 +677,24 @@ def test_a_dry_run_changes_nothing(private_tmux, places, tmp_path, monkeypatch):
     assert said[1:] == [f"cb:0.0  claude --resume s1  cb1  (no folder {disk / 'late'} yet: waited for)",
                         f"cb:0.1  cd {gone} && claude --resume s1  cb1  (no folder {gone}: not started)",
                         f"cb:0.2  shell  (no folder {gone / 'build'}: opens in {tmp_path})"]
+    # And what's running elsewhere, as a restore would find it.
+    transcript(places, "s9")
+    listed(places, os.getpid(), "s9", str(tmp_path))
+    elsewhere = Snapshots(tmp_path / "elsewhere")
+    elsewhere.save([{"name": "cb", "windows": [window([
+        pane(str(tmp_path), {"session_id": "s9", "name": "cb9", "cwd": str(tmp_path), "args": []})])]}], 1000)
+    said = []
+    restore(elsewhere, Tmux(private_tmux.name), places=places, wait=0, dry_run=True, say=said.append)
+    assert said[1:] == ["cb:0.0  claude --resume s9  cb9  (running elsewhere: not started)"]
 
 
-def test_the_app_finds_what_there_is_to_restore_and_takes_snapshots(private_tmux, places, tmp_path):
+def test_the_app_takes_snapshots(private_tmux, places, tmp_path):
     private_tmux.new_session("running")
     store = Snapshots(tmp_path / "state")
     keeper = Keeper(store, Tmux(private_tmux.name), places, log=lambda _: None)
-    assert keeper.restorable() is None                          # nothing saved yet
     keeper.save_soon()
     assert wait_for(lambda: store.paths())
-    assert keeper.restorable() is None                          # all of it is running
-    store.save([{"name": "gone", "windows": [window([pane(str(tmp_path))])]}], 1000)
-    path, saved = keeper.restorable()
-    assert saved == 1000 and store.load(path)["sessions"][0]["name"] == "gone"
-
-
-def test_with_no_snapshots_the_menu_does_not_ask_tmux(places, tmp_path):
-    class NotAsked:
-        def sessions(self, timeout: float = 10) -> set:
-            raise AssertionError("tmux was asked")
-    assert Keeper(Snapshots(tmp_path / "state"), NotAsked(), places, log=lambda _: None).restorable() is None
+    assert store.load(store.paths()[0])["sessions"][0]["name"] == "running"
 
 
 def test_the_app_takes_over_from_ccsnap_and_restores_in_the_background(private_tmux, places, tmp_path, monkeypatch):
@@ -573,15 +706,16 @@ def test_the_app_takes_over_from_ccsnap_and_restores_in_the_background(private_t
     keeper.take_over()
     assert wait_for(lambda: said) == ["switched off ccsnap's systemd timer (ccsnap.timer): CTally takes the snapshots now"]
 
-    store.save([{"name": "gone", "windows": [window([pane(str(tmp_path))])]}], 1000)
+    path = store.save([{"name": "gone", "windows": [window([pane(str(tmp_path))])]},
+                       {"name": "left", "windows": [window([pane(str(tmp_path))])]}], 1000)
     gate = threading.Event()
     keeper.pool.submit(gate.wait)                                       # holds the restore back
-    keeper.restore_soon()
-    assert keeper.restoring and keeper.restorable() is None             # one at a time
+    assert keeper.restore_soon(path, {"gone": None})
+    assert keeper.restoring and not keeper.restore_soon()               # one at a time
     gate.set()
     assert wait_for(lambda: not keeper.restoring, timeout=20)
-    assert "gone" in private_tmux("list-sessions", "-F", "#{session_name}").split()
-    assert keeper.restorable() is None and store.restored_this_boot()
+    made = private_tmux("list-sessions", "-F", "#{session_name}").split()
+    assert "gone" in made and "left" not in made and store.restored_this_boot()
     assert not [line for line in said if "stopped" in line or "left out" in line], said
 
 
@@ -618,9 +752,22 @@ def test_the_snapshot_command(private_tmux):
     assert "keep: a tmux session of that name is running" in done.stdout
     assert private_tmux("has-session", "-t", "=work", check=False) == ""
     assert "work" not in private_tmux("list-sessions", "-F", "#{session_name}").split()
-    done = ctally("restore", "1")
+    done = ctally("show")
+    assert done.returncode == 0, done.stderr
+    assert "  keep  1 pane, 0 Claude Code  (running now: a restore leaves it as it is)" in done.stdout, done.stdout
+    assert "  work  1 pane, 0 Claude Code\n" in done.stdout and "    work:0.0" in done.stdout
+    done = ctally("show", "2")
+    assert done.returncode == 1 and "no snapshot 2" in done.stderr
+    done = ctally("restore", "--only", "nowhere")
+    assert done.returncode == 1 and "no tmux session 'nowhere' in that snapshot" in done.stderr
+    done = ctally("restore", "--only", "work:0.0")
+    assert done.returncode == 1 and "no Claude Code session in work:0.0" in done.stderr
+    done = ctally("list", "--only", "work")
+    assert done.returncode == 2 and "--only is for `ctally snapshot restore`" in done.stderr
+    done = ctally("restore", "1", "--only", "work")
     assert done.returncode == 0 and "made 1 tmux session(s), started 0 Claude Code session(s)" in done.stdout, \
         done.stdout + done.stderr
+    assert "keep: a tmux session" not in done.stdout                    # not asked for, so not told of
     assert "work" in private_tmux("list-sessions", "-F", "#{session_name}").split()
 
 
@@ -676,3 +823,20 @@ def test_ccsnap_s_timer_is_switched_off_only_when_it_is_on(monkeypatch):
     ran.clear()
     assert stop_ccsnap(run(False)) is None
     assert all("disable" not in args for args in ran)
+
+
+def test_what_only_asks_for():
+    from ctally.cli import snapshot_choice
+    sessions = [{"name": "cb", "windows": [window([pane("/w", {"session_id": "s1", "cwd": "/w", "args": []}),
+                                                   pane("/w", index=1)])]},
+                {"name": "aux", "windows": []}]
+    assert snapshot_choice(["cb:0.0", "aux"], sessions) == {"cb": {"0.0"}, "aux": None}
+    assert snapshot_choice(["cb:0.0, aux,"], sessions) == {"cb": {"0.0"}, "aux": None}
+    assert snapshot_choice(["cb:0.0,cb"], sessions) == {"cb": None}             # all of it, then
+    assert snapshot_choice(["cb", "cb:0.0"], sessions) == {"cb": None}
+    assert "no Claude Code session in cb:0.1" in snapshot_choice(["cb:0.1"], sessions)    # a plain shell
+    assert "no tmux session 'nope'" in snapshot_choice(["nope"], sessions)
+    # A comma parts names, but one can have a comma in it.
+    sessions.append({"name": "a,b", "windows": []})
+    assert snapshot_choice(["a,b"], sessions) == {"a,b": None}
+    assert snapshot_choice(["cb,aux"], sessions) == {"cb": None, "aux": None}

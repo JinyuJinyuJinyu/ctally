@@ -98,27 +98,77 @@ SCRIPT = textwrap.dedent('''
     c.set_snapshot_days(14)
     assert window.keep_box.value() == 14 and window.keep_box.suffix() == " days"
 
-    # Restore Sessions: hidden while everything in the snapshot is running...
+    # Restore Sessions…: there while there are snapshots, and without asking tmux.
     restore = QAction("Restore Sessions")
+    tmux_asked = []
+    real_sessions = c.keeper.tmux.sessions
+    c.keeper.tmux.sessions = lambda timeout=10: tmux_asked.append(True) or real_sessions(timeout)
     c._offer_restore(restore)
-    assert not restore.isVisible()
-    # ...offered, saying when it was saved, once a session in it isn't...
+    assert restore.isVisible() and restore.isEnabled() and restore.text() == "Restore Sessions…" and not tmux_asked
+    c.keeper.tmux.sessions = real_sessions
+    # It opens a window that shows what the snapshot has: the tmux sessions, what's running
+    # now left as it is, and the Claude Code sessions in them, ticked.
+    from PySide6.QtCore import Qt
+    store = c.keeper.store
+    here = os.environ["CCSNAP_HOME"]
+    claude_pane = {"index": 0, "cwd": here, "active": True, "command": "bash",
+                   "claude": {"session_id": "s1", "name": "cb1", "cwd": here, "args": []}}
+    shell_pane = {"index": 1, "cwd": here, "active": False, "command": "bash"}
+    win = {"index": 0, "name": "w", "layout": "", "active": True, "width": 80, "height": 24, "auto_rename": False}
+    chosen_path = store.save([{"name": "keep", "windows": [dict(win, panes=[dict(shell_pane, index=0)])]},
+                              {"name": "work", "windows": [dict(win, panes=[claude_pane, shell_pane])]},
+                              {"name": "else", "windows": [dict(win, panes=[dict(shell_pane, index=0)])]}],
+                             time.time() + 5)
     c.keeper.tmux("kill-session", "-t", "=work")
-    c._offer_restore(restore)
-    assert restore.isVisible() and restore.isEnabled() and restore.text().startswith("Restore Sessions ("), \\
-        restore.text()
-    # ...greyed while it's being brought back...
+    c.restore_sessions()
+    picker = c.restore_window
+    assert picker.isVisible() and picker.picker.count() == len(store.paths()) and picker.paths[0] == chosen_path
+    tops = [picker.tree.topLevelItem(i) for i in range(picker.tree.topLevelItemCount())]
+    assert [t.text(0) for t in tops] == ["keep", "work", "else"]
+    keep, work, other = tops
+    assert keep.text(2) == "running now" and not keep.flags() & Qt.ItemIsUserCheckable
+    assert work.checkState(0) == Qt.Checked and other.checkState(0) == Qt.Checked
+    claude_row, shell_row = work.child(0), work.child(1)
+    assert claude_row.text(0) == "cb1 (nothing said yet: a new session)" and claude_row.checkState(0) == Qt.Checked
+    assert shell_row.text(0) == "shell" and not shell_row.flags() & Qt.ItemIsUserCheckable
+    assert picker.choice() == {"work": {"0.0"}, "else": set()}
+    assert picker.summary.text() == "2 tmux sessions, 1 Claude Code session"
+    # A tick on a tmux session goes to its Claude Code sessions; one on a Claude Code session
+    # brings its tmux session with it.
+    work.setCheckState(0, Qt.Unchecked)
+    assert claude_row.checkState(0) == Qt.Unchecked and picker.choice() == {"else": set()}
+    claude_row.setCheckState(0, Qt.Checked)
+    assert work.checkState(0) == Qt.Checked and picker.choice() == {"work": {"0.0"}, "else": set()}
+    claude_row.setCheckState(0, Qt.Unchecked)
+    other.setCheckState(0, Qt.Unchecked)
+    assert picker.choice() == {"work": set()} and picker.restore_button.isEnabled()
+    work.setCheckState(0, Qt.Unchecked)
+    assert not picker.restore_button.isEnabled() and picker.summary.text() == "Nothing ticked"
+    work.setCheckState(0, Qt.Checked)
+    claude_row.setCheckState(0, Qt.Unchecked)
+    # Asked for again while it's open, it's as I left it.
+    c.restore_sessions()
+    assert c.restore_window is picker and picker.choice() == {"work": set()}
+    # One at a time: while a restore is under way, another waits, and the window says so.
     gate = threading.Event()
     c.keeper.pool.submit(gate.wait)
-    c.restore_sessions()
+    c.keeper.restoring = True
     c._offer_restore(restore)
-    assert restore.isVisible() and not restore.isEnabled() and restore.text() == "Restoring Sessions…"
+    assert not restore.isEnabled() and restore.text() == "Restoring Sessions…"
+    picker.restore_button.click()
+    assert picker.isVisible() and "under way" in picker.summary.text()
+    c.keeper.restoring = False
+    # Restore brings back what's ticked, and only that: work, its Claude Code session a shell.
+    picker.restore_button.click()
+    assert not picker.isVisible() and c.keeper.restoring
     gate.set()
     assert until(lambda: not c.keeper.restoring)
-    # ...and gone again once it's back.
-    assert "work" in c.keeper.tmux.sessions()
+    running = c.keeper.tmux.sessions()
+    assert "work" in running and "else" not in running, running
+    assert c.keeper.tmux("display", "-p", "-t", "=work:0.0", "#{pane_current_path}").stdout.strip() == \
+        os.path.realpath(here)
     c._offer_restore(restore)
-    assert not restore.isVisible()
+    assert restore.isVisible() and restore.isEnabled()
 
     window.snapshots_switch.click()
     assert not c.keep_snapshots and not c.snapshot_timer.isActive() and prefs.Prefs()["snapshots"] is False
@@ -188,6 +238,18 @@ SCRIPT = textwrap.dedent('''
         c._search_ended()
         box.hide()
         assert calls == ([] if given else ["activate", "hide"]), (given, calls)
+    # Closing a window of CTally's gives the keyboard back, once no other of them is open.
+    calls.clear()
+    c.show_settings()
+    c.settings.close()
+    assert calls.count("hide") == 1, calls
+    calls.clear()
+    c.restore_sessions()
+    c.show_settings()
+    c.settings.close()
+    assert calls.count("hide") == 0, calls
+    c.restore_window.close()
+    assert calls.count("hide") == 1, calls
     system.MAC = was
     print("ok")
 ''')
